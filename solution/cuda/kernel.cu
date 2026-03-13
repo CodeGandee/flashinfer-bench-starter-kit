@@ -452,13 +452,31 @@ __global__ void weighted_scatter_add_kernel(
     const int out_base = t * kHidden + h4 * kVec;
     const int in_base = row * kHidden + h4 * kVec;
     const float4 in_v = *reinterpret_cast<const float4*>(o + in_base);
-    float4 out_v = *reinterpret_cast<float4*>(out + out_base);
-    out_v.x += in_v.x * scale;
-    out_v.y += in_v.y * scale;
-    out_v.z += in_v.z * scale;
-    out_v.w += in_v.w * scale;
-    *reinterpret_cast<float4*>(out + out_base) = out_v;
+    // Use atomicAdd to handle concurrent writes from multiple expert streams
+    // when a token is routed to experts on different streams.
+    atomicAdd(out + out_base + 0, in_v.x * scale);
+    atomicAdd(out + out_base + 1, in_v.y * scale);
+    atomicAdd(out + out_base + 2, in_v.z * scale);
+    atomicAdd(out + out_base + 3, in_v.w * scale);
 }
+
+// Compute exclusive prefix sum of kNumLocalExperts=32 elements with a single warp.
+// offsets[i] = sum(counts[0..i-1]), offsets[0] = 0.
+__global__ void exclusive_scan_32_kernel(
+    const int32_t* __restrict__ counts,  // [kNumLocalExperts]
+    int32_t* __restrict__ offsets) {     // [kNumLocalExperts]
+    const int lane = threadIdx.x;        // 0..31 (one warp)
+    int val = counts[lane];
+    // Hillis-Steele warp inclusive prefix sum
+    for (int s = 1; s < 32; s <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, val, s);
+        if (lane >= s) val += n;
+    }
+    // Convert inclusive -> exclusive: lane i gets sum of counts[0..i-1]
+    const int prev = __shfl_up_sync(0xffffffffu, val, 1);
+    offsets[lane] = (lane == 0) ? 0 : prev;
+}
+
 
 __global__ void f32_to_bf16_kernel(
     const float* __restrict__ in,
@@ -513,6 +531,8 @@ struct LtAlgoCacheEntry {
 };
 
 struct KernelWorkspace {
+    static constexpr int kNumExpertStreams = 4;
+
     int device_index = -1;
     int chunk_cap = 0;
     at::Tensor w13_all;
@@ -535,6 +555,32 @@ struct KernelWorkspace {
     size_t lt_workspace_bytes = 0;
     at::Tensor lt_workspace;
     std::vector<LtAlgoCacheEntry> lt_algo_cache;
+
+    // Multi-stream expert parallelism
+    std::array<cudaStream_t, kNumExpertStreams> expert_streams{};
+    std::array<cublasHandle_t, kNumExpertStreams> expert_cublas_handles{};
+    std::array<at::Tensor, kNumExpertStreams> s_a_chunk{};
+    std::array<at::Tensor, kNumExpertStreams> s_g1_chunk{};
+    std::array<at::Tensor, kNumExpertStreams> s_c_chunk{};
+    std::array<at::Tensor, kNumExpertStreams> s_o_chunk{};
+    bool streams_initialized = false;
+
+    // Pre-allocated no-timing events (avoid create/destroy on every call)
+    cudaEvent_t pre_event = nullptr;
+    std::array<cudaEvent_t, kNumExpertStreams> post_events{};
+    bool events_initialized = false;
+
+    // Pre-allocated per-call tensors (resized as T grows) to avoid per-call allocation overhead
+    int max_t_ws = 0;
+    at::Tensor ws_topk_idx;    // [max_t_ws, kTopK]
+    at::Tensor ws_topk_w;      // [max_t_ws, kTopK]
+    at::Tensor ws_packed_tok;  // [max_t_ws * kTopK]
+    at::Tensor ws_packed_w;    // [max_t_ws * kTopK]
+    at::Tensor ws_out_f32;     // [max_t_ws, kHidden]
+    at::Tensor ws_counts;      // [kNumLocalExperts]
+    at::Tensor ws_offsets;     // [kNumLocalExperts] — computed by GPU exclusive scan
+    at::Tensor ws_cursors;     // [kNumLocalExperts]
+    int32_t* pinned_h_counts = nullptr;   // pinned host buffer for fast D→H copy
 };
 
 std::array<uint64_t, 2> sample_device_signature(const void* device_ptr, size_t bytes) {
@@ -918,6 +964,48 @@ KernelWorkspace& get_workspace(
         ws.lt_workspace_bytes = 0;
         ws.lt_workspace = at::Tensor();
         ws.lt_algo_cache.clear();
+        ws.streams_initialized = false;
+        ws.events_initialized = false;
+        const cublasMath_t math_mode = CUBLAS_TF32_TENSOR_OP_MATH;
+        for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+            if (ws.expert_streams[si] != nullptr) {
+                cudaStreamDestroy(ws.expert_streams[si]);
+                ws.expert_streams[si] = nullptr;
+            }
+            if (ws.expert_cublas_handles[si] != nullptr) {
+                cublasDestroy(ws.expert_cublas_handles[si]);
+                ws.expert_cublas_handles[si] = nullptr;
+            }
+            CUDA_CHECK(cudaStreamCreateWithFlags(&ws.expert_streams[si], cudaStreamNonBlocking));
+            CUBLAS_CHECK(cublasCreate(&ws.expert_cublas_handles[si]));
+            CUBLAS_CHECK(cublasSetStream(ws.expert_cublas_handles[si], ws.expert_streams[si]));
+            CUBLAS_CHECK(cublasSetMathMode(ws.expert_cublas_handles[si], math_mode));
+            CUBLAS_CHECK(cublasSetAtomicsMode(ws.expert_cublas_handles[si], CUBLAS_ATOMICS_ALLOWED));
+            ws.s_a_chunk[si]  = at::empty({chunk_cap, kHidden}, f32_opts);
+            ws.s_g1_chunk[si] = at::empty({chunk_cap, 2 * kIntermediate}, f32_opts);
+            ws.s_c_chunk[si]  = at::empty({chunk_cap, kIntermediate}, f32_opts);
+            ws.s_o_chunk[si]  = at::empty({chunk_cap, kHidden}, f32_opts);
+        }
+        ws.streams_initialized = true;
+    }
+    if (!ws.events_initialized) {
+        if (ws.pre_event != nullptr) {
+            cudaEventDestroy(ws.pre_event);
+            ws.pre_event = nullptr;
+        }
+        CUDA_CHECK(cudaEventCreateWithFlags(&ws.pre_event, cudaEventDisableTiming));
+        for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+            if (ws.post_events[si] != nullptr) {
+                cudaEventDestroy(ws.post_events[si]);
+                ws.post_events[si] = nullptr;
+            }
+            CUDA_CHECK(cudaEventCreateWithFlags(&ws.post_events[si], cudaEventDisableTiming));
+        }
+        ws.events_initialized = true;
+    }
+    // Initialize pinned host buffer for fast D→H copy of counts.
+    if (ws.pinned_h_counts == nullptr) {
+        CUDA_CHECK(cudaMallocHost(&ws.pinned_h_counts, sizeof(int32_t) * kNumLocalExperts));
     }
     return ws;
 }
@@ -1001,20 +1089,14 @@ at::Tensor kernel(
     const int short_chunk = parse_env_int("FUSEMOE_SHORT_CHUNK", 512);
     const int base_chunk = parse_env_int("FUSEMOE_BASE_CHUNK", kMaxTkChunk);
     const int long_chunk = parse_env_int("FUSEMOE_LONG_CHUNK", kMaxTkChunkLong);
-    int gemm_n_align = 8;
+    int gemm_n_align = 1;
     const char* gemm_align_env = std::getenv("FUSEMOE_GEMM_N_ALIGN");
     if (gemm_align_env != nullptr && gemm_align_env[0] != 0) {
-        gemm_n_align = parse_env_int("FUSEMOE_GEMM_N_ALIGN", 8);
-    } else {
-        const int short_align_threshold = parse_env_int("FUSEMOE_SHORT_ALIGN_THRESHOLD", 128);
-        const int short_gemm_n_align = parse_env_int("FUSEMOE_SHORT_GEMM_N_ALIGN", 16);
-        if (t <= short_align_threshold) {
-            gemm_n_align = short_gemm_n_align;
-        }
+        gemm_n_align = parse_env_int("FUSEMOE_GEMM_N_ALIGN", 1);
     }
     if (gemm_n_align != 1 && gemm_n_align != 2 && gemm_n_align != 4 &&
         gemm_n_align != 8 && gemm_n_align != 16 && gemm_n_align != 32) {
-        gemm_n_align = 8;
+        gemm_n_align = 1;
     }
     const int elem_threads_override = parse_env_int("FUSEMOE_ELEM_THREADS", 0);
     const int act_threads_override = parse_env_int("FUSEMOE_ACT_THREADS", 0);
@@ -1028,8 +1110,33 @@ at::Tensor kernel(
     auto& c_chunk = ws.c_chunk;
     auto& o_chunk = ws.o_chunk;
 
-    auto topk_idx = at::empty({t, kTopK}, idx_opts);
-    auto topk_w = at::empty({t, kTopK}, f32_opts);
+    // Grow per-call workspace tensors if T has increased since last allocation.
+    if (t > ws.max_t_ws || !ws.ws_counts.defined()) {
+        ws.max_t_ws = t;
+        ws.ws_topk_idx   = at::empty({t, kTopK}, idx_opts);
+        ws.ws_topk_w     = at::empty({t, kTopK}, f32_opts);
+        ws.ws_packed_tok = at::empty({t * kTopK}, idx_opts);
+        ws.ws_packed_w   = at::empty({t * kTopK}, f32_opts);
+        ws.ws_out_f32    = at::empty({t, kHidden}, f32_opts);
+        ws.ws_counts     = at::empty({kNumLocalExperts}, idx_opts);
+        ws.ws_offsets    = at::empty({kNumLocalExperts}, idx_opts);
+        ws.ws_cursors    = at::empty({kNumLocalExperts}, idx_opts);
+    }
+    at::Tensor& topk_idx   = ws.ws_topk_idx;
+    at::Tensor& topk_w     = ws.ws_topk_w;
+    at::Tensor& packed_tok = ws.ws_packed_tok;
+    at::Tensor& packed_w   = ws.ws_packed_w;
+    at::Tensor& out_f32    = ws.ws_out_f32;
+    at::Tensor& counts     = ws.ws_counts;
+    at::Tensor& offsets    = ws.ws_offsets;
+    at::Tensor& cursors    = ws.ws_cursors;
+
+    // Zero counts and cursors for this call (async, no host sync)
+    CUDA_CHECK(cudaMemsetAsync(counts.data_ptr<int32_t>(), 0,
+        sizeof(int32_t) * kNumLocalExperts, stream));
+    CUDA_CHECK(cudaMemsetAsync(cursors.data_ptr<int32_t>(), 0,
+        sizeof(int32_t) * kNumLocalExperts, stream));
+
 
     const int threads = 256;
     routing_kernel<<<t, threads, 0, stream>>>(
@@ -1041,7 +1148,6 @@ at::Tensor kernel(
         topk_w.data_ptr<float>());
     CUDA_CHECK(cudaGetLastError());
 
-    auto counts = at::zeros({kNumLocalExperts}, idx_opts);
     count_local_assignments_kernel<<<div_up(t * kTopK, threads), threads, 0, stream>>>(
         topk_idx.data_ptr<int32_t>(),
         t,
@@ -1049,48 +1155,36 @@ at::Tensor kernel(
         counts.data_ptr<int32_t>());
     CUDA_CHECK(cudaGetLastError());
 
-    std::array<int32_t, kNumLocalExperts> h_counts{};
-    CUDA_CHECK(cudaMemcpy(
-        h_counts.data(),
-        counts.data_ptr<int32_t>(),
-        sizeof(int32_t) * kNumLocalExperts,
-        cudaMemcpyDeviceToHost));
+    // GPU-side exclusive scan: compute offsets without blocking D→H round-trip
+    exclusive_scan_32_kernel<<<1, kNumLocalExperts, 0, stream>>>(
+        counts.data_ptr<int32_t>(), offsets.data_ptr<int32_t>());
+    CUDA_CHECK(cudaGetLastError());
 
-    std::array<int32_t, kNumLocalExperts> h_offsets{};
-    int32_t total_local_assignments = 0;
-    for (int le = 0; le < kNumLocalExperts; ++le) {
-        h_offsets[le] = total_local_assignments;
-        total_local_assignments += h_counts[le];
-    }
-
-    auto offsets = at::empty({kNumLocalExperts}, idx_opts);
-    auto cursors = at::zeros({kNumLocalExperts}, idx_opts);
-    CUDA_CHECK(cudaMemcpy(
+    // Scatter immediately using GPU-computed offsets (no host sync needed)
+    scatter_local_assignments_kernel<<<div_up(t * kTopK, threads), threads, 0, stream>>>(
+        topk_idx.data_ptr<int32_t>(),
+        topk_w.data_ptr<float>(),
+        t,
+        static_cast<int>(local_expert_offset),
         offsets.data_ptr<int32_t>(),
-        h_offsets.data(),
-        sizeof(int32_t) * kNumLocalExperts,
-        cudaMemcpyHostToDevice));
+        cursors.data_ptr<int32_t>(),
+        packed_tok.data_ptr<int32_t>(),
+        packed_w.data_ptr<float>());
+    CUDA_CHECK(cudaGetLastError());
 
-    auto packed_tok = at::empty({total_local_assignments}, idx_opts);
-    auto packed_w = at::empty({total_local_assignments}, f32_opts);
-    if (total_local_assignments > 0) {
-        scatter_local_assignments_kernel<<<div_up(t * kTopK, threads), threads, 0, stream>>>(
-            topk_idx.data_ptr<int32_t>(),
-            topk_w.data_ptr<float>(),
-            t,
-            static_cast<int>(local_expert_offset),
-            offsets.data_ptr<int32_t>(),
-            cursors.data_ptr<int32_t>(),
-            packed_tok.data_ptr<int32_t>(),
-            packed_w.data_ptr<float>());
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    auto out_f32 = at::empty({t, kHidden}, f32_opts);
-    CUDA_CHECK(cudaMemset(
+    CUDA_CHECK(cudaMemsetAsync(
         out_f32.data_ptr<float>(),
         0,
-        static_cast<size_t>(t) * kHidden * sizeof(float)));
+        static_cast<size_t>(t) * kHidden * sizeof(float),
+        stream));
+
+    // Async D→H copy of counts to pinned buffer; CPU setup below overlaps with GPU work
+    CUDA_CHECK(cudaMemcpyAsync(
+        ws.pinned_h_counts,
+        counts.data_ptr<int32_t>(),
+        sizeof(int32_t) * kNumLocalExperts,
+        cudaMemcpyDeviceToHost,
+        stream));
 
     cublasHandle_t handle = get_cublas_handle(stream);
     const float alpha = 1.0f;
@@ -1150,10 +1244,21 @@ at::Tensor kernel(
         ws.dequant_ready.fill(0);
     }
 
+    // Sync main stream: scatter + out_f32_zero + pinned DtoH copy are all complete
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    // Recompute CPU-side prefix offsets from pinned counts (32 iters, negligible)
+    std::array<int32_t, kNumLocalExperts> h_offsets{};
+    int32_t total_local_assignments = 0;
+    for (int le = 0; le < kNumLocalExperts; ++le) {
+        h_offsets[le] = total_local_assignments;
+        total_local_assignments += ws.pinned_h_counts[le];
+    }
+
     std::array<int, kNumLocalExperts> active_experts{};
     int active_count = 0;
     for (int le = 0; le < kNumLocalExperts; ++le) {
-        if (h_counts[le] > 0) {
+        if (ws.pinned_h_counts[le] > 0) {
             active_experts[active_count++] = le;
         }
     }
@@ -1194,9 +1299,21 @@ at::Tensor kernel(
         }
     }
 
+    // Use GPU-side events to synchronize between main stream and expert streams.
+    // Pre-allocated no-timing events avoid create/destroy overhead on every call.
+    CUDA_CHECK(cudaEventRecord(ws.pre_event, stream));
+    for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+        CUDA_CHECK(cudaStreamWaitEvent(ws.expert_streams[si], ws.pre_event, 0));
+    }
+
+    // Process experts using kNumExpertStreams concurrent CUDA streams.
+    // Each stream has its own workspace buffers (s_a_chunk, s_g1_chunk, s_c_chunk, s_o_chunk)
+    // and its own cuBLAS handle. Experts are distributed round-robin across streams.
+    // weighted_scatter_add uses atomicAdd so concurrent writes to out_f32 are safe.
     for (int i = 0; i < active_count; ++i) {
+        const int si = i % KernelWorkspace::kNumExpertStreams;
         const int le = active_experts[i];
-        const int tk = h_counts[le];
+        const int tk = ws.pinned_h_counts[le];
         if (tk == 0) {
             continue;
         }
@@ -1205,15 +1322,18 @@ at::Tensor kernel(
         float* w13_ptr = w13_all.data_ptr<float>() + static_cast<int64_t>(le) * w13_elems;
         float* w2_ptr = w2_all.data_ptr<float>() + static_cast<int64_t>(le) * w2_elems;
 
+        cudaStream_t es = ws.expert_streams[si];
+        cublasHandle_t eh = ws.expert_cublas_handles[si];
+
         for (int start = 0; start < tk; start += tk_chunk) {
             const int cur = std::min(tk_chunk, tk - start);
             const int cur_gemm = round_up(cur, gemm_n_align);
             int32_t* tok_idx_ptr = packed_tok.data_ptr<int32_t>() + base + start;
             float* tok_w_ptr = packed_w.data_ptr<float>() + base + start;
-            float* a_ptr = a_chunk.data_ptr<float>();
-            float* g1_ptr = g1_chunk.data_ptr<float>();
-            float* c_ptr = c_chunk.data_ptr<float>();
-            float* o_ptr = o_chunk.data_ptr<float>();
+            float* a_ptr = ws.s_a_chunk[si].data_ptr<float>();
+            float* g1_ptr = ws.s_g1_chunk[si].data_ptr<float>();
+            float* c_ptr = ws.s_c_chunk[si].data_ptr<float>();
+            float* o_ptr = ws.s_o_chunk[si].data_ptr<float>();
             const int elem_threads = sanitize_thread_count(
                 elem_threads_override,
                 (cur < 128) ? 128 : 256);
@@ -1221,7 +1341,7 @@ at::Tensor kernel(
                 act_threads_override,
                 (cur < 16) ? 64 : ((cur < 128) ? 128 : 256));
 
-            gather_dequant_hidden_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, stream>>>(
+            gather_dequant_hidden_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
                 hidden_ptr,
                 hidden_scale_ptr,
                 tok_idx_ptr,
@@ -1229,79 +1349,50 @@ at::Tensor kernel(
                 cur,
                 a_ptr);
 
-            const bool use_lt = lt_enabled_for_input && cur_gemm >= lt_min_n;
-            bool gemm1_done = false;
-            if (use_lt) {
-                gemm1_done = run_cublaslt_matmul(
-                    ws,
-                    lt_handle,
-                    stream,
-                    LtGemmKind::kGemm1,
-                    cur_gemm,
-                    gemm_compute_type,
-                    a_ptr,
-                    w13_ptr,
-                    g1_ptr,
-                    alpha,
-                    beta0);
-            }
-            if (!gemm1_done) {
-                // G1^T[2I, cur] = W13[2I, H] * A^T[H, cur]
-                CUBLAS_CHECK(cublasGemmEx(
-                    handle,
-                    CUBLAS_OP_T, CUBLAS_OP_N,
-                    2 * kIntermediate, cur_gemm, kHidden,
-                    &alpha,
-                    w13_ptr, CUDA_R_32F, kHidden,
-                    a_ptr, CUDA_R_32F, kHidden,
-                    &beta0,
-                    g1_ptr, CUDA_R_32F, 2 * kIntermediate,
-                    gemm_compute_type,
-                    gemm1_algo));
-            }
+            // G1^T[2I, cur] = W13[2I, H] * A^T[H, cur]
+            CUBLAS_CHECK(cublasGemmEx(
+                eh,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                2 * kIntermediate, cur_gemm, kHidden,
+                &alpha,
+                w13_ptr, CUDA_R_32F, kHidden,
+                a_ptr, CUDA_R_32F, kHidden,
+                &beta0,
+                g1_ptr, CUDA_R_32F, 2 * kIntermediate,
+                gemm_compute_type,
+                gemm1_algo));
 
-            swiglu_kernel<<<div_up(cur * kIntermediate, act_threads), act_threads, 0, stream>>>(
+            swiglu_kernel<<<div_up(cur * kIntermediate, act_threads), act_threads, 0, es>>>(
                 g1_ptr,
                 cur,
                 c_ptr);
 
-            bool gemm2_done = false;
-            if (use_lt) {
-                gemm2_done = run_cublaslt_matmul(
-                    ws,
-                    lt_handle,
-                    stream,
-                    LtGemmKind::kGemm2,
-                    cur_gemm,
-                    gemm_compute_type,
-                    c_ptr,
-                    w2_ptr,
-                    o_ptr,
-                    alpha,
-                    beta0);
-            }
-            if (!gemm2_done) {
-                // O^T[H, cur] = W2[H, I] * C^T[I, cur]
-                CUBLAS_CHECK(cublasGemmEx(
-                    handle,
-                    CUBLAS_OP_T, CUBLAS_OP_N,
-                    kHidden, cur_gemm, kIntermediate,
-                    &alpha,
-                    w2_ptr, CUDA_R_32F, kIntermediate,
-                    c_ptr, CUDA_R_32F, kIntermediate,
-                    &beta0,
-                    o_ptr, CUDA_R_32F, kHidden,
-                    gemm_compute_type,
-                    gemm2_algo));
-            }
+            // O^T[H, cur] = W2[H, I] * C^T[I, cur]
+            CUBLAS_CHECK(cublasGemmEx(
+                eh,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                kHidden, cur_gemm, kIntermediate,
+                &alpha,
+                w2_ptr, CUDA_R_32F, kIntermediate,
+                c_ptr, CUDA_R_32F, kIntermediate,
+                &beta0,
+                o_ptr, CUDA_R_32F, kHidden,
+                gemm_compute_type,
+                gemm2_algo));
 
-            weighted_scatter_add_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, stream>>>(
+            weighted_scatter_add_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
                 o_ptr,
                 tok_idx_ptr,
                 tok_w_ptr,
                 cur,
                 out_f32.data_ptr<float>());
         }
+    }
+
+    // After all expert launches, make main stream wait for each expert stream via pre-allocated events.
+    for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+        CUDA_CHECK(cudaEventRecord(ws.post_events[si], ws.expert_streams[si]));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, ws.post_events[si], 0));
     }
 
     auto out_bf16 = at::empty({t, kHidden}, bf16_opts);
