@@ -2,6 +2,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -288,6 +289,49 @@ __global__ void gather_dequant_hidden_kernel(
     *reinterpret_cast<float4*>(out_a + out_base) = out_v;
 }
 
+// FP16 output version: FP8→FP16 is exact (FP8 has 3-bit mantissa, FP16 has 10-bit).
+// Using FP16 output halves GEMM1 activation bandwidth vs FP32.
+__global__ void gather_dequant_hidden_fp16_kernel(
+    const uint8_t* __restrict__ hidden_fp8,       // [T, H]
+    const float* __restrict__ hidden_scale,       // [H/128, T]
+    const int32_t* __restrict__ token_idx,        // [Tk]
+    int t,
+    int tk,
+    __half* __restrict__ out_a) {                 // [Tk, H]
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int kVec = 4;
+    const int total = tk * (kHidden / kVec);
+    if (idx >= total) {
+        return;
+    }
+    const int row = idx / (kHidden / kVec);
+    const int h4 = idx % (kHidden / kVec);
+    const unsigned lane = threadIdx.x & 31u;
+    int tok = 0;
+    if (lane == 0u) {
+        tok = token_idx[row];
+    }
+    tok = __shfl_sync(0xffffffffu, tok, 0);
+
+    const int base_h = h4 * kVec;
+    const int out_base = row * kHidden + base_h;
+    const int in_base = tok * kHidden + base_h;
+    const int hb = base_h / kBlock;
+    float scale = 0.0f;
+    if (lane == 0u) {
+        scale = hidden_scale[hb * t + tok];
+    }
+    scale = __shfl_sync(0xffffffffu, scale, 0);
+    const float f0 = fp8_to_float(hidden_fp8[in_base + 0]) * scale;
+    const float f1 = fp8_to_float(hidden_fp8[in_base + 1]) * scale;
+    const float f2 = fp8_to_float(hidden_fp8[in_base + 2]) * scale;
+    const float f3 = fp8_to_float(hidden_fp8[in_base + 3]) * scale;
+    // Write as two half2 (8 bytes, efficient store)
+    __half2* out_ptr = reinterpret_cast<__half2*>(out_a + out_base);
+    out_ptr[0] = __float22half2_rn(make_float2(f0, f1));
+    out_ptr[1] = __float22half2_rn(make_float2(f2, f3));
+}
+
 __global__ void dequant_w13_kernel(
     const uint8_t* __restrict__ w13_fp8,          // [2I, H]
     const float* __restrict__ w13_scale,          // [2I/128, H/128]
@@ -346,6 +390,43 @@ __global__ void dequant_w13_batched_kernel(
         w13_all_out[base + 1] = fp8_to_float(w13_all_fp8[base + 1]) * s;
         w13_all_out[base + 2] = fp8_to_float(w13_all_fp8[base + 2]) * s;
         w13_all_out[base + 3] = fp8_to_float(w13_all_fp8[base + 3]) * s;
+    }
+}
+
+// FP16 output version: FP8→FP16 is exact. Halves GEMM1 weight bandwidth.
+__global__ void dequant_w13_batched_fp16_kernel(
+    const uint8_t* __restrict__ w13_all_fp8,      // [E_local, 2I, H]
+    const float* __restrict__ w13_all_scale,      // [E_local, 2I/128, H/128]
+    const int32_t* __restrict__ expert_ids,       // [E_dequant]
+    __half* __restrict__ w13_all_out) {           // [E_local, 2I, H] as FP16
+    constexpr int kWarpSize = 32;
+    constexpr int kVec = 4;
+
+    const int hb = blockIdx.x;
+    const int ob = blockIdx.y;
+    const int expert = expert_ids[blockIdx.z];
+    const int tid = threadIdx.x;
+    const int warp_id = tid / kWarpSize;
+    const int lane = tid % kWarpSize;
+
+    const int row0 = ob * kBlock;
+    const int col0 = hb * kBlock;
+    const int64_t expert_w13_base = static_cast<int64_t>(expert) * (2 * kIntermediate) * kHidden;
+    const int64_t expert_s13_base = static_cast<int64_t>(expert) * ((2 * kIntermediate) / kBlock) * (kHidden / kBlock);
+    const float s = w13_all_scale[expert_s13_base + ob * (kHidden / kBlock) + hb];
+
+    for (int r = warp_id; r < kBlock; r += 8) {
+        const int o = row0 + r;
+        const int h = col0 + lane * kVec;
+        const int64_t base = expert_w13_base + static_cast<int64_t>(o) * kHidden + h;
+        const float f0 = fp8_to_float(w13_all_fp8[base + 0]) * s;
+        const float f1 = fp8_to_float(w13_all_fp8[base + 1]) * s;
+        const float f2 = fp8_to_float(w13_all_fp8[base + 2]) * s;
+        const float f3 = fp8_to_float(w13_all_fp8[base + 3]) * s;
+        // Write as two half2 for efficient 8-byte stores
+        __half2* h2_out = reinterpret_cast<__half2*>(w13_all_out + base);
+        h2_out[0] = __float22half2_rn(make_float2(f0, f1));
+        h2_out[1] = __float22half2_rn(make_float2(f2, f3));
     }
 }
 
@@ -535,9 +616,9 @@ struct KernelWorkspace {
 
     int device_index = -1;
     int chunk_cap = 0;
-    at::Tensor w13_all;
-    at::Tensor w2_all;
-    at::Tensor a_chunk;
+    at::Tensor w13_all;   // [E_local, 2I, H] as FP16 (halves GEMM1 weight bandwidth)
+    at::Tensor w2_all;    // [E_local, H, I] as FP32 (GEMM2 stays FP32)
+    at::Tensor a_chunk;   // legacy, unused in multi-stream path
     at::Tensor g1_chunk;
     at::Tensor c_chunk;
     at::Tensor o_chunk;
@@ -559,10 +640,10 @@ struct KernelWorkspace {
     // Multi-stream expert parallelism
     std::array<cudaStream_t, kNumExpertStreams> expert_streams{};
     std::array<cublasHandle_t, kNumExpertStreams> expert_cublas_handles{};
-    std::array<at::Tensor, kNumExpertStreams> s_a_chunk{};
-    std::array<at::Tensor, kNumExpertStreams> s_g1_chunk{};
-    std::array<at::Tensor, kNumExpertStreams> s_c_chunk{};
-    std::array<at::Tensor, kNumExpertStreams> s_o_chunk{};
+    std::array<at::Tensor, kNumExpertStreams> s_a_chunk{};   // FP16: [chunk_cap, H]
+    std::array<at::Tensor, kNumExpertStreams> s_g1_chunk{};  // FP32: [chunk_cap, 2I]
+    std::array<at::Tensor, kNumExpertStreams> s_c_chunk{};   // FP32: [chunk_cap, I]
+    std::array<at::Tensor, kNumExpertStreams> s_o_chunk{};   // FP32: [chunk_cap, H]
     bool streams_initialized = false;
 
     // Pre-allocated no-timing events (avoid create/destroy on every call)
@@ -944,9 +1025,10 @@ KernelWorkspace& get_workspace(
     if (need_realloc) {
         ws.device_index = device_index;
         ws.chunk_cap = chunk_cap;
-        ws.w13_all = at::empty({kNumLocalExperts, 2 * kIntermediate, kHidden}, f32_opts);
+        const auto half_opts = f32_opts.dtype(at::kHalf);
+        ws.w13_all = at::empty({kNumLocalExperts, 2 * kIntermediate, kHidden}, half_opts);
         ws.w2_all = at::empty({kNumLocalExperts, kHidden, kIntermediate}, f32_opts);
-        ws.a_chunk = at::empty({chunk_cap, kHidden}, f32_opts);
+        ws.a_chunk = at::empty({chunk_cap, kHidden}, half_opts);
         ws.g1_chunk = at::empty({chunk_cap, 2 * kIntermediate}, f32_opts);
         ws.c_chunk = at::empty({chunk_cap, kIntermediate}, f32_opts);
         ws.o_chunk = at::empty({chunk_cap, kHidden}, f32_opts);
@@ -981,7 +1063,7 @@ KernelWorkspace& get_workspace(
             CUBLAS_CHECK(cublasSetStream(ws.expert_cublas_handles[si], ws.expert_streams[si]));
             CUBLAS_CHECK(cublasSetMathMode(ws.expert_cublas_handles[si], math_mode));
             CUBLAS_CHECK(cublasSetAtomicsMode(ws.expert_cublas_handles[si], CUBLAS_ATOMICS_ALLOWED));
-            ws.s_a_chunk[si]  = at::empty({chunk_cap, kHidden}, f32_opts);
+            ws.s_a_chunk[si]  = at::empty({chunk_cap, kHidden}, half_opts);
             ws.s_g1_chunk[si] = at::empty({chunk_cap, 2 * kIntermediate}, f32_opts);
             ws.s_c_chunk[si]  = at::empty({chunk_cap, kIntermediate}, f32_opts);
             ws.s_o_chunk[si]  = at::empty({chunk_cap, kHidden}, f32_opts);
@@ -1189,11 +1271,15 @@ at::Tensor kernel(
     cublasHandle_t handle = get_cublas_handle(stream);
     const float alpha = 1.0f;
     const float beta0 = 0.0f;
-    const cublasComputeType_t gemm_compute_type =
+    // GEMM1 uses FP16 inputs → must use CUBLAS_COMPUTE_32F (not FAST_TF32, which is for FP32 inputs)
+    // GEMM2 uses FP32 inputs → can use FAST_TF32 for extra speed
+    const cublasComputeType_t gemm1_compute_type = CUBLAS_COMPUTE_32F;
+    const cublasComputeType_t gemm2_compute_type =
         env_is_fp32_math() ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
     const cublasGemmAlgo_t gemm1_algo = parse_gemm_algo("FUSEMOE_GEMM1_ALGO", CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     const cublasGemmAlgo_t gemm2_algo = parse_gemm_algo("FUSEMOE_GEMM2_ALGO", CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    const bool use_cublaslt = parse_env_bool("FUSEMOE_USE_CUBLASLT", true);
+    // Disable cublasLt: its matrix layout descriptors are FP32 and incompatible with FP16 w13.
+    const bool use_cublaslt = false;
     const bool lt_longseq_only = parse_env_bool("FUSEMOE_LT_LONGSEQ_ONLY", true);
     const int lt_min_n = parse_env_int("FUSEMOE_LT_MIN_N", 128);
     const int lt_workspace_mb = parse_env_int("FUSEMOE_LT_WORKSPACE_MB", 64);
@@ -1279,11 +1365,11 @@ at::Tensor kernel(
             cudaMemcpyHostToDevice));
 
         dim3 w13_grid(kHidden / kBlock, (2 * kIntermediate) / kBlock, static_cast<unsigned int>(dequant_count));
-        dequant_w13_batched_kernel<<<w13_grid, threads, 0, stream>>>(
+        dequant_w13_batched_fp16_kernel<<<w13_grid, threads, 0, stream>>>(
             w13_all_ptr,
             s13_all_ptr,
             ws.dequant_ids.data_ptr<int32_t>(),
-            w13_all.data_ptr<float>());
+            reinterpret_cast<__half*>(w13_all.data_ptr()));
         CUDA_CHECK(cudaGetLastError());
 
         dim3 w2_grid(kIntermediate / kBlock, kHidden / kBlock, static_cast<unsigned int>(dequant_count));
@@ -1300,9 +1386,10 @@ at::Tensor kernel(
     }
 
     // Use GPU-side events to synchronize between main stream and expert streams.
-    // Pre-allocated no-timing events avoid create/destroy overhead on every call.
+    // Only fan out to streams that will actually receive work (avoids extra API calls for small T).
+    const int n_active_streams = std::min(active_count, (int)KernelWorkspace::kNumExpertStreams);
     CUDA_CHECK(cudaEventRecord(ws.pre_event, stream));
-    for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+    for (int si = 0; si < n_active_streams; ++si) {
         CUDA_CHECK(cudaStreamWaitEvent(ws.expert_streams[si], ws.pre_event, 0));
     }
 
@@ -1319,7 +1406,8 @@ at::Tensor kernel(
         }
         const int32_t base = h_offsets[le];
 
-        float* w13_ptr = w13_all.data_ptr<float>() + static_cast<int64_t>(le) * w13_elems;
+        // w13 is cached as FP16; w2 stays FP32 (GEMM2 is FP32×FP32)
+        const __half* w13_ptr = reinterpret_cast<const __half*>(w13_all.data_ptr()) + static_cast<int64_t>(le) * w13_elems;
         float* w2_ptr = w2_all.data_ptr<float>() + static_cast<int64_t>(le) * w2_elems;
 
         cudaStream_t es = ws.expert_streams[si];
@@ -1330,7 +1418,7 @@ at::Tensor kernel(
             const int cur_gemm = round_up(cur, gemm_n_align);
             int32_t* tok_idx_ptr = packed_tok.data_ptr<int32_t>() + base + start;
             float* tok_w_ptr = packed_w.data_ptr<float>() + base + start;
-            float* a_ptr = ws.s_a_chunk[si].data_ptr<float>();
+            __half* a_ptr = reinterpret_cast<__half*>(ws.s_a_chunk[si].data_ptr());
             float* g1_ptr = ws.s_g1_chunk[si].data_ptr<float>();
             float* c_ptr = ws.s_c_chunk[si].data_ptr<float>();
             float* o_ptr = ws.s_o_chunk[si].data_ptr<float>();
@@ -1341,7 +1429,8 @@ at::Tensor kernel(
                 act_threads_override,
                 (cur < 16) ? 64 : ((cur < 128) ? 128 : 256));
 
-            gather_dequant_hidden_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
+            // Gather FP8 activations and dequantize to FP16 (exact: FP8 has 3-bit mantissa)
+            gather_dequant_hidden_fp16_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
                 hidden_ptr,
                 hidden_scale_ptr,
                 tok_idx_ptr,
@@ -1349,17 +1438,18 @@ at::Tensor kernel(
                 cur,
                 a_ptr);
 
+            // GEMM1: FP16×FP16→FP32 (TensorCore with FP32 accumulation, 2x less bandwidth)
             // G1^T[2I, cur] = W13[2I, H] * A^T[H, cur]
             CUBLAS_CHECK(cublasGemmEx(
                 eh,
                 CUBLAS_OP_T, CUBLAS_OP_N,
                 2 * kIntermediate, cur_gemm, kHidden,
                 &alpha,
-                w13_ptr, CUDA_R_32F, kHidden,
-                a_ptr, CUDA_R_32F, kHidden,
+                w13_ptr, CUDA_R_16F, kHidden,
+                a_ptr, CUDA_R_16F, kHidden,
                 &beta0,
                 g1_ptr, CUDA_R_32F, 2 * kIntermediate,
-                gemm_compute_type,
+                gemm1_compute_type,
                 gemm1_algo));
 
             swiglu_kernel<<<div_up(cur * kIntermediate, act_threads), act_threads, 0, es>>>(
@@ -1367,6 +1457,7 @@ at::Tensor kernel(
                 cur,
                 c_ptr);
 
+            // GEMM2: FP32×FP32→FP32 (unchanged; c_ptr is FP32 swiglu output)
             // O^T[H, cur] = W2[H, I] * C^T[I, cur]
             CUBLAS_CHECK(cublasGemmEx(
                 eh,
@@ -1377,7 +1468,7 @@ at::Tensor kernel(
                 c_ptr, CUDA_R_32F, kIntermediate,
                 &beta0,
                 o_ptr, CUDA_R_32F, kHidden,
-                gemm_compute_type,
+                gemm2_compute_type,
                 gemm2_algo));
 
             weighted_scatter_add_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
@@ -1389,8 +1480,8 @@ at::Tensor kernel(
         }
     }
 
-    // After all expert launches, make main stream wait for each expert stream via pre-allocated events.
-    for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+    // After all expert launches, make main stream wait for each used expert stream.
+    for (int si = 0; si < n_active_streams; ++si) {
         CUDA_CHECK(cudaEventRecord(ws.post_events[si], ws.expert_streams[si]));
         CUDA_CHECK(cudaStreamWaitEvent(stream, ws.post_events[si], 0));
     }

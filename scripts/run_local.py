@@ -77,9 +77,13 @@ def run_benchmark(solution: Solution, config: BenchmarkConfig = None) -> dict:
 
 
 def print_results(results: dict):
-    """Print benchmark results in a formatted way."""
+    """Print benchmark results in a formatted way, including average speedup."""
     for def_name, traces in results.items():
         print(f"\n{def_name}:")
+
+        # Collect per-workload speedups for averaging
+        speedups = []
+
         for workload_uuid, result in traces.items():
             status = result.get("status")
             print(f"  Workload {workload_uuid[:8]}...: {status}", end="")
@@ -88,7 +92,9 @@ def print_results(results: dict):
                 print(f" | {result['latency_ms']:.3f} ms", end="")
 
             if result.get("speedup_factor") is not None:
-                print(f" | {result['speedup_factor']:.2f}x speedup", end="")
+                speedup = result["speedup_factor"]
+                speedups.append(speedup)
+                print(f" | {speedup:.2f}x speedup", end="")
 
             if result.get("max_abs_error") is not None:
                 abs_err = result["max_abs_error"]
@@ -96,6 +102,10 @@ def print_results(results: dict):
                 print(f" | abs_err={abs_err:.2e}, rel_err={rel_err:.2e}", end="")
 
             print()
+
+        if speedups:
+            avg_speedup = sum(speedups) / len(speedups)
+            print(f"\n  Average speedup over {len(speedups)} workloads: {avg_speedup:.3f}x")
 
 
 def main():
