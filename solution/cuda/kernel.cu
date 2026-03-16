@@ -9,6 +9,7 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -490,6 +491,42 @@ __global__ void dequant_w2_batched_kernel(
     }
 }
 
+// FP16 output version of w2 dequant. FP8→FP16 exact, halves GEMM2 weight bandwidth.
+__global__ void dequant_w2_batched_fp16_kernel(
+    const uint8_t* __restrict__ w2_all_fp8,       // [E_local, H, I]
+    const float* __restrict__ w2_all_scale,       // [E_local, H/128, I/128]
+    const int32_t* __restrict__ expert_ids,       // [E_dequant]
+    __half* __restrict__ w2_all_out) {            // [E_local, H, I] as FP16
+    constexpr int kWarpSize = 32;
+    constexpr int kVec = 4;
+
+    const int ib = blockIdx.x;
+    const int hb = blockIdx.y;
+    const int expert = expert_ids[blockIdx.z];
+    const int tid = threadIdx.x;
+    const int warp_id = tid / kWarpSize;
+    const int lane = tid % kWarpSize;
+
+    const int row0 = hb * kBlock;
+    const int col0 = ib * kBlock;
+    const int64_t expert_w2_base = static_cast<int64_t>(expert) * kHidden * kIntermediate;
+    const int64_t expert_s2_base = static_cast<int64_t>(expert) * (kHidden / kBlock) * (kIntermediate / kBlock);
+    const float s = w2_all_scale[expert_s2_base + hb * (kIntermediate / kBlock) + ib];
+
+    for (int r = warp_id; r < kBlock; r += 8) {
+        const int h = row0 + r;
+        const int i = col0 + lane * kVec;
+        const int64_t base = expert_w2_base + static_cast<int64_t>(h) * kIntermediate + i;
+        const float f0 = fp8_to_float(w2_all_fp8[base + 0]) * s;
+        const float f1 = fp8_to_float(w2_all_fp8[base + 1]) * s;
+        const float f2 = fp8_to_float(w2_all_fp8[base + 2]) * s;
+        const float f3 = fp8_to_float(w2_all_fp8[base + 3]) * s;
+        __half2* h2_out = reinterpret_cast<__half2*>(w2_all_out + base);
+        h2_out[0] = __float22half2_rn(make_float2(f0, f1));
+        h2_out[1] = __float22half2_rn(make_float2(f2, f3));
+    }
+}
+
 __global__ void swiglu_kernel(
     const float* __restrict__ g1, // [Tk, 2I]
     int tk,
@@ -507,38 +544,256 @@ __global__ void swiglu_kernel(
     c[idx] = silu_x2 * x1;
 }
 
-__global__ void weighted_scatter_add_kernel(
-    const float* __restrict__ o,      // [Tk, H]
-    const int32_t* __restrict__ tok,  // [Tk]
-    const float* __restrict__ w,      // [Tk]
+// Fused SwiGLU + per-row max scaling → FP16 output.
+// Approach: compute swiglu, find row-max, divide by max (so values in [-1,1]), convert to FP16.
+// This prevents FP16 overflow while preserving precision (FP16 has 10-bit mantissa ≈ 0.1% error).
+// GEMM2 output must be rescaled back by row_scale afterwards.
+// Use 256 threads/block = kIntermediate/8 (8 elements per thread).
+__global__ void swiglu_rowscale_fp16_kernel(
+    const float* __restrict__ g1,   // [Tk, 2I] FP32
     int tk,
-    float* __restrict__ out) {        // [T, H]
+    __half* __restrict__ c_fp16,    // [Tk, I] FP16 output (values in [-1, 1])
+    float* __restrict__ row_scale   // [Tk] per-row scale factors
+) {
+    constexpr int kThreads = 256;
+    constexpr int kElemsPerThread = kIntermediate / kThreads;  // 2048/256 = 8
+
+    const int row = blockIdx.x;
+    if (row >= tk) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float smem_warp_max[kThreads / 32];  // 8 warp maxes
+    __shared__ float s_inv_scale;
+
+    // Step 1: compute swiglu values, store in registers, find local max
+    float local_vals[kElemsPerThread];
+    float local_max = 0.0f;
+    const int row_base_g1 = row * (2 * kIntermediate);
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        const int i = tid * kElemsPerThread + j;
+        const float x1 = g1[row_base_g1 + i];
+        const float x2 = g1[row_base_g1 + kIntermediate + i];
+        const float val = (x2 / (1.0f + __expf(-x2))) * x1;
+        local_vals[j] = val;
+        local_max = fmaxf(local_max, fabsf(val));
+    }
+
+    // Step 2: warp reduce max
+    for (int s = 16; s > 0; s >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, s));
+    }
+    if (lane == 0) smem_warp_max[warp_id] = local_max;
+    __syncthreads();
+
+    // Step 3: block reduce (first warp reduces 8 warp maxes)
+    if (warp_id == 0) {
+        float block_max = (lane < (kThreads / 32)) ? smem_warp_max[lane] : 0.0f;
+        for (int s = 16; s > 0; s >>= 1) {
+            block_max = fmaxf(block_max, __shfl_down_sync(0xffffffffu, block_max, s));
+        }
+        if (lane == 0) {
+            // Ensure scale >= 1 so values fit in [-1, 1] for FP16
+            const float scale = (block_max > 1.0f) ? block_max : 1.0f;
+            row_scale[row] = scale;
+            s_inv_scale = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+
+    // Step 4: scale values and write FP16 (now in [-1, 1], no overflow)
+    const float inv_scale = s_inv_scale;
+    const int row_base_c = row * kIntermediate;
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        c_fp16[row_base_c + tid * kElemsPerThread + j] = __float2half(local_vals[j] * inv_scale);
+    }
+}
+
+// Batched SwiGLU + per-row max scaling.
+// Grid: dim3(max_M_batch, active_count). Block: 256 threads.
+// d_counts[blockIdx.y] = actual token count for expert blockIdx.y; skip padding rows.
+__global__ void swiglu_rowscale_fp16_batched_kernel(
+    const __half* __restrict__ g1,         // [active_count × max_M, 2I] FP16
+    int max_M,
+    const int32_t* __restrict__ d_counts,  // [active_count] actual token counts
+    __half* __restrict__ c_fp16,           // [active_count × max_M, I]
+    float* __restrict__ row_scale          // [active_count × max_M]
+) {
+    constexpr int kThreads = 256;
+    constexpr int kElemsPerThread = kIntermediate / kThreads;  // 8
+
+    const int expert = blockIdx.y;
+    const int row = blockIdx.x;
+    if (row >= d_counts[expert]) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float smem_warp_max[kThreads / 32];
+    __shared__ float s_inv_scale;
+
+    const int g1_row_base = (expert * max_M + row) * (2 * kIntermediate);
+    float local_vals[kElemsPerThread];
+    float local_max = 0.0f;
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        const int i = tid * kElemsPerThread + j;
+        const float x1 = __half2float(g1[g1_row_base + i]);
+        const float x2 = __half2float(g1[g1_row_base + kIntermediate + i]);
+        const float val = (x2 / (1.0f + __expf(-x2))) * x1;
+        local_vals[j] = val;
+        local_max = fmaxf(local_max, fabsf(val));
+    }
+    for (int s = 16; s > 0; s >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, s));
+    }
+    if (lane == 0) smem_warp_max[warp_id] = local_max;
+    __syncthreads();
+    if (warp_id == 0) {
+        float block_max = (lane < (kThreads / 32)) ? smem_warp_max[lane] : 0.0f;
+        for (int s = 16; s > 0; s >>= 1) {
+            block_max = fmaxf(block_max, __shfl_down_sync(0xffffffffu, block_max, s));
+        }
+        if (lane == 0) {
+            const float scale = (block_max > 1.0f) ? block_max : 1.0f;
+            row_scale[expert * max_M + row] = scale;
+            s_inv_scale = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+    const float inv_scale = s_inv_scale;
+    const int c_row_base = (expert * max_M + row) * kIntermediate;
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        c_fp16[c_row_base + tid * kElemsPerThread + j] = __float2half(local_vals[j] * inv_scale);
+    }
+}
+
+// Fused: apply per-row scale (from swiglu row-max) + routing weight, then scatter-add to output.
+// Eliminates the intermediate write-back of the scaled o buffer (saves one full read of o_ptr).
+// kHidden/kVec = 1792 = 7 * blockDim, so no warp ever straddles a row boundary → broadcast valid.
+__global__ void scale_and_scatter_add_kernel(
+    const float* __restrict__ o,           // [cur, H] unscaled GEMM2 output
+    const float* __restrict__ row_scale,   // [cur] per-row swiglu scale
+    const int32_t* __restrict__ tok,       // [cur] token indices
+    const float* __restrict__ w,           // [cur] routing weights
+    int cur,
+    float* __restrict__ out) {             // [T, H] accumulated output
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     constexpr int kVec = 4;
-    const int total = tk * (kHidden / kVec);
-    if (idx >= total) {
-        return;
-    }
+    const int total = cur * (kHidden / kVec);
+    if (idx >= total) return;
     const int row = idx / (kHidden / kVec);
     const int h4 = idx % (kHidden / kVec);
     const unsigned lane = threadIdx.x & 31u;
     int t = 0;
-    float scale = 0.0f;
+    float combined_scale = 0.0f;
     if (lane == 0u) {
         t = tok[row];
-        scale = w[row];
+        combined_scale = row_scale[row] * w[row];
     }
     t = __shfl_sync(0xffffffffu, t, 0);
-    scale = __shfl_sync(0xffffffffu, scale, 0);
+    combined_scale = __shfl_sync(0xffffffffu, combined_scale, 0);
     const int out_base = t * kHidden + h4 * kVec;
     const int in_base = row * kHidden + h4 * kVec;
     const float4 in_v = *reinterpret_cast<const float4*>(o + in_base);
-    // Use atomicAdd to handle concurrent writes from multiple expert streams
-    // when a token is routed to experts on different streams.
-    atomicAdd(out + out_base + 0, in_v.x * scale);
-    atomicAdd(out + out_base + 1, in_v.y * scale);
-    atomicAdd(out + out_base + 2, in_v.z * scale);
-    atomicAdd(out + out_base + 3, in_v.w * scale);
+    atomicAdd(out + out_base + 0, in_v.x * combined_scale);
+    atomicAdd(out + out_base + 1, in_v.y * combined_scale);
+    atomicAdd(out + out_base + 2, in_v.z * combined_scale);
+    atomicAdd(out + out_base + 3, in_v.w * combined_scale);
+}
+
+// Batched FP8→FP16 gather: one kernel covers all active experts.
+// Grid: dim3(div_up(max_M * kHidden/4, blockDim.x), active_count). Block: 256.
+// kHidden/4 = 1792 = 7 * 256, so a block always covers a single row (all threads share tok/scale).
+__global__ void gather_dequant_hidden_fp16_batched_v2_kernel(
+    const uint8_t* __restrict__ hidden_fp8,       // [T, H]
+    const float* __restrict__ hidden_scale,        // [H/kBlock, T]
+    const int32_t* __restrict__ packed_tok_all,    // [total_assignments]
+    const int32_t* __restrict__ d_base_offsets,    // [active_count] base offset per active expert
+    const int32_t* __restrict__ d_counts,          // [active_count] tk per active expert
+    int t,
+    int max_M,
+    __half* __restrict__ b_a_base)                 // [active_count × max_M, H]
+{
+    constexpr int kVec = 4;
+    const int i = blockIdx.y;
+    const int tk = d_counts[i];
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = tk * (kHidden / kVec);
+    if (idx >= total) return;
+
+    const int row = idx / (kHidden / kVec);
+    const int h4  = idx % (kHidden / kVec);
+    const unsigned lane = threadIdx.x & 31u;
+
+    // All threads in a block share the same row (1792 = 7 × 256 = exact multiple).
+    int tok;
+    if (lane == 0u) tok = packed_tok_all[d_base_offsets[i] + row];
+    tok = __shfl_sync(0xffffffffu, tok, 0);
+
+    const int base_h = h4 * kVec;
+    const int hb = base_h / kBlock;
+    float scale;
+    if (lane == 0u) scale = hidden_scale[hb * t + tok];
+    scale = __shfl_sync(0xffffffffu, scale, 0);
+
+    const int in_base  = tok * kHidden + base_h;
+    const int64_t out_base = (int64_t)i * max_M * kHidden + (int64_t)row * kHidden + base_h;
+
+    const float f0 = fp8_to_float(hidden_fp8[in_base + 0]) * scale;
+    const float f1 = fp8_to_float(hidden_fp8[in_base + 1]) * scale;
+    const float f2 = fp8_to_float(hidden_fp8[in_base + 2]) * scale;
+    const float f3 = fp8_to_float(hidden_fp8[in_base + 3]) * scale;
+    __half2* out_ptr = reinterpret_cast<__half2*>(b_a_base + out_base);
+    out_ptr[0] = __float22half2_rn(make_float2(f0, f1));
+    out_ptr[1] = __float22half2_rn(make_float2(f2, f3));
+}
+
+// Batched scatter: one kernel covers all active experts.
+// Grid: dim3(div_up(max_M * kHidden/4, blockDim.x), active_count). Block: 256.
+__global__ void scale_and_scatter_add_batched_v2_kernel(
+    const __half* __restrict__ b_o_base,          // [active_count × max_M, H] FP16
+    const float* __restrict__ b_scale_base,        // [active_count × max_M]
+    const int32_t* __restrict__ packed_tok_all,
+    const float* __restrict__ packed_w_all,
+    const int32_t* __restrict__ d_base_offsets,    // [active_count]
+    const int32_t* __restrict__ d_counts,          // [active_count]
+    int max_M,
+    float* __restrict__ out)                       // [T, H]
+{
+    constexpr int kVec = 4;
+    const int i = blockIdx.y;
+    const int tk = d_counts[i];
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = tk * (kHidden / kVec);
+    if (idx >= total) return;
+
+    const int row = idx / (kHidden / kVec);
+    const int h4  = idx % (kHidden / kVec);
+    const unsigned lane = threadIdx.x & 31u;
+
+    // All threads in block share tok and combined_scale (same row, verified by 1792 = 7 × 256).
+    int tok_out;
+    float combined_scale;
+    if (lane == 0u) {
+        const int base = d_base_offsets[i];
+        tok_out = packed_tok_all[base + row];
+        combined_scale = b_scale_base[(int64_t)i * max_M + row] * packed_w_all[base + row];
+    }
+    tok_out        = __shfl_sync(0xffffffffu, tok_out,        0);
+    combined_scale = __shfl_sync(0xffffffffu, combined_scale, 0);
+
+    const int out_base = tok_out * kHidden + h4 * kVec;
+    const int64_t in_base = (int64_t)i * max_M * kHidden + (int64_t)row * kHidden + h4 * kVec;
+    const __half2* h2ptr = reinterpret_cast<const __half2*>(b_o_base + in_base);
+    const float2 f01 = __half22float2(h2ptr[0]);
+    const float2 f23 = __half22float2(h2ptr[1]);
+    atomicAdd(out + out_base + 0, f01.x * combined_scale);
+    atomicAdd(out + out_base + 1, f01.y * combined_scale);
+    atomicAdd(out + out_base + 2, f23.x * combined_scale);
+    atomicAdd(out + out_base + 3, f23.y * combined_scale);
 }
 
 // Compute exclusive prefix sum of kNumLocalExperts=32 elements with a single warp.
@@ -612,7 +867,7 @@ struct LtAlgoCacheEntry {
 };
 
 struct KernelWorkspace {
-    static constexpr int kNumExpertStreams = 4;
+    static constexpr int kNumExpertStreams = 8;
 
     int device_index = -1;
     int chunk_cap = 0;
@@ -640,10 +895,12 @@ struct KernelWorkspace {
     // Multi-stream expert parallelism
     std::array<cudaStream_t, kNumExpertStreams> expert_streams{};
     std::array<cublasHandle_t, kNumExpertStreams> expert_cublas_handles{};
-    std::array<at::Tensor, kNumExpertStreams> s_a_chunk{};   // FP16: [chunk_cap, H]
-    std::array<at::Tensor, kNumExpertStreams> s_g1_chunk{};  // FP32: [chunk_cap, 2I]
-    std::array<at::Tensor, kNumExpertStreams> s_c_chunk{};   // FP32: [chunk_cap, I]
-    std::array<at::Tensor, kNumExpertStreams> s_o_chunk{};   // FP32: [chunk_cap, H]
+    std::array<at::Tensor, kNumExpertStreams> s_a_chunk{};         // FP16: [chunk_cap, H]
+    std::array<at::Tensor, kNumExpertStreams> s_g1_chunk{};        // FP32: [chunk_cap, 2I]
+    std::array<at::Tensor, kNumExpertStreams> s_c_fp16_chunk{};    // FP16: [chunk_cap, I] (rowscaled)
+    std::array<at::Tensor, kNumExpertStreams> s_c_row_scale{};     // FP32: [chunk_cap] per-row scales
+    std::array<at::Tensor, kNumExpertStreams> s_o_chunk{};         // FP32: [chunk_cap, H]
+    std::array<at::Tensor, kNumExpertStreams> s_gemm_workspace{};  // cuBLAS workspace per stream
     bool streams_initialized = false;
 
     // Pre-allocated no-timing events (avoid create/destroy on every call)
@@ -662,6 +919,19 @@ struct KernelWorkspace {
     at::Tensor ws_offsets;     // [kNumLocalExperts] — computed by GPU exclusive scan
     at::Tensor ws_cursors;     // [kNumLocalExperts]
     int32_t* pinned_h_counts = nullptr;   // pinned host buffer for fast D→H copy
+    alignas(64) std::atomic<bool> cpu_sync_flag{false};  // spin-poll target for cudaLaunchHostFunc
+
+    // Batched GEMM workspace (cublasGemmBatchedEx path)
+    // Packed buffers grow dynamically as max_M_batch increases
+    at::Tensor b_a_all;        // FP16: [kNumLocalExperts × max_M_batch, kHidden]
+    at::Tensor b_g1_all;       // FP16: [kNumLocalExperts × max_M_batch, 2I]
+    at::Tensor b_c_fp16_all;   // FP16: [kNumLocalExperts × max_M_batch, I]
+    at::Tensor b_c_scale_all;  // FP32: [kNumLocalExperts × max_M_batch] per-row scales
+    at::Tensor b_o_all;        // FP16: [kNumLocalExperts × max_M_batch, kHidden]
+    // Device buffer: [6 × kNumLocalExperts] void* + [kNumLocalExperts] int32
+    at::Tensor d_batch_ptr_buf;
+    void** pinned_batch_ptrs = nullptr;  // pinned host mirror of d_batch_ptr_buf
+    int max_M_batch = 0;
 };
 
 std::array<uint64_t, 2> sample_device_signature(const void* device_ptr, size_t bytes) {
@@ -1027,7 +1297,7 @@ KernelWorkspace& get_workspace(
         ws.chunk_cap = chunk_cap;
         const auto half_opts = f32_opts.dtype(at::kHalf);
         ws.w13_all = at::empty({kNumLocalExperts, 2 * kIntermediate, kHidden}, half_opts);
-        ws.w2_all = at::empty({kNumLocalExperts, kHidden, kIntermediate}, f32_opts);
+        ws.w2_all = at::empty({kNumLocalExperts, kHidden, kIntermediate}, half_opts);
         ws.a_chunk = at::empty({chunk_cap, kHidden}, half_opts);
         ws.g1_chunk = at::empty({chunk_cap, 2 * kIntermediate}, f32_opts);
         ws.c_chunk = at::empty({chunk_cap, kIntermediate}, f32_opts);
@@ -1048,6 +1318,7 @@ KernelWorkspace& get_workspace(
         ws.lt_algo_cache.clear();
         ws.streams_initialized = false;
         ws.events_initialized = false;
+        ws.max_M_batch = 0;  // force re-alloc of packed buffers on next call
         const cublasMath_t math_mode = CUBLAS_TF32_TENSOR_OP_MATH;
         for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
             if (ws.expert_streams[si] != nullptr) {
@@ -1063,10 +1334,18 @@ KernelWorkspace& get_workspace(
             CUBLAS_CHECK(cublasSetStream(ws.expert_cublas_handles[si], ws.expert_streams[si]));
             CUBLAS_CHECK(cublasSetMathMode(ws.expert_cublas_handles[si], math_mode));
             CUBLAS_CHECK(cublasSetAtomicsMode(ws.expert_cublas_handles[si], CUBLAS_ATOMICS_ALLOWED));
-            ws.s_a_chunk[si]  = at::empty({chunk_cap, kHidden}, half_opts);
-            ws.s_g1_chunk[si] = at::empty({chunk_cap, 2 * kIntermediate}, f32_opts);
-            ws.s_c_chunk[si]  = at::empty({chunk_cap, kIntermediate}, f32_opts);
-            ws.s_o_chunk[si]  = at::empty({chunk_cap, kHidden}, f32_opts);
+            ws.s_a_chunk[si]        = at::empty({chunk_cap, kHidden}, half_opts);
+            ws.s_g1_chunk[si]       = at::empty({chunk_cap, 2 * kIntermediate}, f32_opts);
+            ws.s_c_fp16_chunk[si]   = at::empty({chunk_cap, kIntermediate}, half_opts);
+            ws.s_c_row_scale[si]    = at::empty({chunk_cap}, f32_opts);
+            ws.s_o_chunk[si]        = at::empty({chunk_cap, kHidden}, f32_opts);
+            // Provide a workspace so cuBLAS can select algorithms requiring extra memory.
+            constexpr size_t kGemmWorkspaceBytes = 8 << 20;  // 8 MB per handle
+            ws.s_gemm_workspace[si] = at::empty({static_cast<int64_t>(kGemmWorkspaceBytes)},
+                                                f32_opts.dtype(at::kByte));
+            CUBLAS_CHECK(cublasSetWorkspace(ws.expert_cublas_handles[si],
+                                            ws.s_gemm_workspace[si].data_ptr<uint8_t>(),
+                                            kGemmWorkspaceBytes));
         }
         ws.streams_initialized = true;
     }
@@ -1089,6 +1368,16 @@ KernelWorkspace& get_workspace(
     if (ws.pinned_h_counts == nullptr) {
         CUDA_CHECK(cudaMallocHost(&ws.pinned_h_counts, sizeof(int32_t) * kNumLocalExperts));
     }
+    // Initialize batched GEMM pointer buffer (device + pinned host).
+    if (!ws.d_batch_ptr_buf.defined()) {
+        // Layout: 6 ptr arrays (each kNumLocalExperts entries) + 2 count arrays (int32): active_counts + base_offsets
+        constexpr size_t kBatchBufBytes =
+            static_cast<size_t>(kNumLocalExperts) * (6 * sizeof(void*) + 2 * sizeof(int32_t));
+        ws.d_batch_ptr_buf = at::empty({static_cast<int64_t>(kBatchBufBytes)},
+                                        f32_opts.dtype(at::kByte));
+        CUDA_CHECK(cudaMallocHost(&ws.pinned_batch_ptrs,
+                                  static_cast<size_t>(kNumLocalExperts) * (6 * sizeof(void*) + 2 * sizeof(int32_t))));
+    }
     return ws;
 }
 
@@ -1102,11 +1391,15 @@ cublasLtHandle_t get_cublaslt_handle() {
 
 cublasHandle_t get_cublas_handle(cudaStream_t stream) {
     static thread_local cublasHandle_t handle = nullptr;
+    static thread_local void* workspace = nullptr;
     if (handle == nullptr) {
         CUBLAS_CHECK(cublasCreate(&handle));
         const cublasMath_t math_mode = env_is_fp32_math() ? CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
         CUBLAS_CHECK(cublasSetMathMode(handle, math_mode));
         CUBLAS_CHECK(cublasSetAtomicsMode(handle, CUBLAS_ATOMICS_ALLOWED));
+        constexpr size_t kWorkspaceBytes = 32ull << 20;  // 32 MB
+        CUDA_CHECK(cudaMalloc(&workspace, kWorkspaceBytes));
+        CUBLAS_CHECK(cublasSetWorkspace(handle, workspace, kWorkspaceBytes));
     }
     CUBLAS_CHECK(cublasSetStream(handle, stream));
     return handle;
@@ -1271,11 +1564,11 @@ at::Tensor kernel(
     cublasHandle_t handle = get_cublas_handle(stream);
     const float alpha = 1.0f;
     const float beta0 = 0.0f;
-    // GEMM1 uses FP16 inputs → must use CUBLAS_COMPUTE_32F (not FAST_TF32, which is for FP32 inputs)
-    // GEMM2 uses FP32 inputs → can use FAST_TF32 for extra speed
+    const __half h_alpha = __float2half(1.0f);
+    const __half h_beta0 = __float2half(0.0f);
+    // Both GEMMs use FP16 inputs with FP16 output; accumulate in FP32 for precision.
     const cublasComputeType_t gemm1_compute_type = CUBLAS_COMPUTE_32F;
-    const cublasComputeType_t gemm2_compute_type =
-        env_is_fp32_math() ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
+    const cublasComputeType_t gemm2_compute_type = CUBLAS_COMPUTE_32F;
     const cublasGemmAlgo_t gemm1_algo = parse_gemm_algo("FUSEMOE_GEMM1_ALGO", CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     const cublasGemmAlgo_t gemm2_algo = parse_gemm_algo("FUSEMOE_GEMM2_ALGO", CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     // Disable cublasLt: its matrix layout descriptors are FP32 and incompatible with FP16 w13.
@@ -1373,11 +1666,11 @@ at::Tensor kernel(
         CUDA_CHECK(cudaGetLastError());
 
         dim3 w2_grid(kIntermediate / kBlock, kHidden / kBlock, static_cast<unsigned int>(dequant_count));
-        dequant_w2_batched_kernel<<<w2_grid, threads, 0, stream>>>(
+        dequant_w2_batched_fp16_kernel<<<w2_grid, threads, 0, stream>>>(
             w2_all_ptr,
             s2_all_ptr,
             ws.dequant_ids.data_ptr<int32_t>(),
-            w2_all.data_ptr<float>());
+            reinterpret_cast<__half*>(w2_all.data_ptr()));
         CUDA_CHECK(cudaGetLastError());
 
         for (int i = 0; i < dequant_count; ++i) {
@@ -1385,106 +1678,132 @@ at::Tensor kernel(
         }
     }
 
-    // Use GPU-side events to synchronize between main stream and expert streams.
-    // Only fan out to streams that will actually receive work (avoids extra API calls for small T).
-    const int n_active_streams = std::min(active_count, (int)KernelWorkspace::kNumExpertStreams);
-    CUDA_CHECK(cudaEventRecord(ws.pre_event, stream));
-    for (int si = 0; si < n_active_streams; ++si) {
-        CUDA_CHECK(cudaStreamWaitEvent(ws.expert_streams[si], ws.pre_event, 0));
-    }
-
-    // Process experts using kNumExpertStreams concurrent CUDA streams.
-    // Each stream has its own workspace buffers (s_a_chunk, s_g1_chunk, s_c_chunk, s_o_chunk)
-    // and its own cuBLAS handle. Experts are distributed round-robin across streams.
-    // weighted_scatter_add uses atomicAdd so concurrent writes to out_f32 are safe.
+    // Determine max tokens per expert (for batched GEMM M dimension).
+    if (active_count > 0) {
+    int max_M_raw = 0;
     for (int i = 0; i < active_count; ++i) {
-        const int si = i % KernelWorkspace::kNumExpertStreams;
-        const int le = active_experts[i];
-        const int tk = ws.pinned_h_counts[le];
-        if (tk == 0) {
-            continue;
-        }
-        const int32_t base = h_offsets[le];
+        max_M_raw = std::max(max_M_raw, (int)ws.pinned_h_counts[active_experts[i]]);
+    }
+    const int max_M = round_up(max_M_raw, gemm_n_align > 1 ? gemm_n_align : 16);
 
-        // w13 is cached as FP16; w2 stays FP32 (GEMM2 is FP32×FP32)
-        const __half* w13_ptr = reinterpret_cast<const __half*>(w13_all.data_ptr()) + static_cast<int64_t>(le) * w13_elems;
-        float* w2_ptr = w2_all.data_ptr<float>() + static_cast<int64_t>(le) * w2_elems;
-
-        cudaStream_t es = ws.expert_streams[si];
-        cublasHandle_t eh = ws.expert_cublas_handles[si];
-
-        for (int start = 0; start < tk; start += tk_chunk) {
-            const int cur = std::min(tk_chunk, tk - start);
-            const int cur_gemm = round_up(cur, gemm_n_align);
-            int32_t* tok_idx_ptr = packed_tok.data_ptr<int32_t>() + base + start;
-            float* tok_w_ptr = packed_w.data_ptr<float>() + base + start;
-            __half* a_ptr = reinterpret_cast<__half*>(ws.s_a_chunk[si].data_ptr());
-            float* g1_ptr = ws.s_g1_chunk[si].data_ptr<float>();
-            float* c_ptr = ws.s_c_chunk[si].data_ptr<float>();
-            float* o_ptr = ws.s_o_chunk[si].data_ptr<float>();
-            const int elem_threads = sanitize_thread_count(
-                elem_threads_override,
-                (cur < 128) ? 128 : 256);
-            const int act_threads = sanitize_thread_count(
-                act_threads_override,
-                (cur < 16) ? 64 : ((cur < 128) ? 128 : 256));
-
-            // Gather FP8 activations and dequantize to FP16 (exact: FP8 has 3-bit mantissa)
-            gather_dequant_hidden_fp16_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
-                hidden_ptr,
-                hidden_scale_ptr,
-                tok_idx_ptr,
-                t,
-                cur,
-                a_ptr);
-
-            // GEMM1: FP16×FP16→FP32 (TensorCore with FP32 accumulation, 2x less bandwidth)
-            // G1^T[2I, cur] = W13[2I, H] * A^T[H, cur]
-            CUBLAS_CHECK(cublasGemmEx(
-                eh,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                2 * kIntermediate, cur_gemm, kHidden,
-                &alpha,
-                w13_ptr, CUDA_R_16F, kHidden,
-                a_ptr, CUDA_R_16F, kHidden,
-                &beta0,
-                g1_ptr, CUDA_R_32F, 2 * kIntermediate,
-                gemm1_compute_type,
-                gemm1_algo));
-
-            swiglu_kernel<<<div_up(cur * kIntermediate, act_threads), act_threads, 0, es>>>(
-                g1_ptr,
-                cur,
-                c_ptr);
-
-            // GEMM2: FP32×FP32→FP32 (unchanged; c_ptr is FP32 swiglu output)
-            // O^T[H, cur] = W2[H, I] * C^T[I, cur]
-            CUBLAS_CHECK(cublasGemmEx(
-                eh,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                kHidden, cur_gemm, kIntermediate,
-                &alpha,
-                w2_ptr, CUDA_R_32F, kIntermediate,
-                c_ptr, CUDA_R_32F, kIntermediate,
-                &beta0,
-                o_ptr, CUDA_R_32F, kHidden,
-                gemm2_compute_type,
-                gemm2_algo));
-
-            weighted_scatter_add_kernel<<<div_up(cur * (kHidden / 4), elem_threads), elem_threads, 0, es>>>(
-                o_ptr,
-                tok_idx_ptr,
-                tok_w_ptr,
-                cur,
-                out_f32.data_ptr<float>());
-        }
+    // Grow packed buffers if needed.
+    if (max_M > ws.max_M_batch || !ws.b_a_all.defined()) {
+        ws.max_M_batch = max_M;
+        const auto half_opts = f32_opts.dtype(at::kHalf);
+        const int64_t rows = static_cast<int64_t>(kNumLocalExperts) * max_M;
+        ws.b_a_all       = at::empty({rows, kHidden},              half_opts);
+        ws.b_g1_all      = at::empty({rows, 2 * kIntermediate},    half_opts);
+        ws.b_c_fp16_all  = at::empty({rows, kIntermediate},         half_opts);
+        ws.b_c_scale_all = at::empty({rows},                        f32_opts);
+        ws.b_o_all       = at::empty({rows, kHidden},               half_opts);
     }
 
-    // After all expert launches, make main stream wait for each used expert stream.
-    for (int si = 0; si < n_active_streams; ++si) {
-        CUDA_CHECK(cudaEventRecord(ws.post_events[si], ws.expert_streams[si]));
-        CUDA_CHECK(cudaStreamWaitEvent(stream, ws.post_events[si], 0));
+    const __half* b_a_ptr        = reinterpret_cast<const __half*>(ws.b_a_all.data_ptr());
+    const __half* b_g1_ptr       = reinterpret_cast<const __half*>(ws.b_g1_all.data_ptr());
+    const __half* b_c_fp16_ptr   = reinterpret_cast<const __half*>(ws.b_c_fp16_all.data_ptr());
+    float*        b_c_scale_ptr  = ws.b_c_scale_all.data_ptr<float>();
+    const __half* b_o_ptr        = reinterpret_cast<const __half*>(ws.b_o_all.data_ptr());
+    const __half* w13_all_half   = reinterpret_cast<const __half*>(w13_all.data_ptr());
+    const __half* w2_all_half    = reinterpret_cast<const __half*>(w2_all.data_ptr());
+
+    // Fill pinned host pointer arrays, active counts, and base offsets, then async-copy to device.
+    {
+        const size_t stride = static_cast<size_t>(kNumLocalExperts);
+        void** hp = ws.pinned_batch_ptrs;
+        for (int i = 0; i < active_count; ++i) {
+            const int le = active_experts[i];
+            hp[0*stride + i] = (void*)(w13_all_half   + static_cast<int64_t>(le) * w13_elems);
+            hp[1*stride + i] = (void*)(b_a_ptr         + static_cast<int64_t>(i) * max_M * kHidden);
+            hp[2*stride + i] = (void*)(b_g1_ptr        + static_cast<int64_t>(i) * max_M * 2 * kIntermediate);
+            hp[3*stride + i] = (void*)(w2_all_half    + static_cast<int64_t>(le) * w2_elems);
+            hp[4*stride + i] = (void*)(b_c_fp16_ptr   + static_cast<int64_t>(i) * max_M * kIntermediate);
+            hp[5*stride + i] = (void*)(b_o_ptr         + static_cast<int64_t>(i) * max_M * kHidden);
+        }
+        // Active counts then base offsets follow the 6 pointer arrays.
+        int32_t* hc = reinterpret_cast<int32_t*>(hp + 6 * stride);
+        int32_t* hbo = hc + stride;  // base offsets for packed_tok
+        for (int i = 0; i < active_count; ++i) {
+            hc[i]  = static_cast<int32_t>(ws.pinned_h_counts[active_experts[i]]);
+            hbo[i] = h_offsets[active_experts[i]];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            ws.d_batch_ptr_buf.data_ptr(),
+            ws.pinned_batch_ptrs,
+            static_cast<size_t>(kNumLocalExperts) * (6 * sizeof(void*) + 2 * sizeof(int32_t)),
+            cudaMemcpyHostToDevice, stream));
     }
+    const size_t stride_d = static_cast<size_t>(kNumLocalExperts);
+    uint8_t* d_bp = ws.d_batch_ptr_buf.data_ptr<uint8_t>();
+    const void* const* d_A1 = reinterpret_cast<const void* const*>(d_bp + 0*stride_d*sizeof(void*));
+    const void* const* d_B1 = reinterpret_cast<const void* const*>(d_bp + 1*stride_d*sizeof(void*));
+    void* const*       d_C1 = reinterpret_cast<void* const*>(      d_bp + 2*stride_d*sizeof(void*));
+    const void* const* d_A2 = reinterpret_cast<const void* const*>(d_bp + 3*stride_d*sizeof(void*));
+    const void* const* d_B2 = reinterpret_cast<const void* const*>(d_bp + 4*stride_d*sizeof(void*));
+    void* const*       d_C2 = reinterpret_cast<void* const*>(      d_bp + 5*stride_d*sizeof(void*));
+    const int32_t* d_active_counts  = reinterpret_cast<const int32_t*>(d_bp + 6*stride_d*sizeof(void*));
+    const int32_t* d_base_offsets   = d_active_counts + stride_d;
+
+    // Phase 1: batched FP8→FP16 gather — single kernel on main stream, no fan-out overhead.
+    if (active_count > 0) {
+        const int gather_blocks_x = div_up(max_M * (kHidden / 4), 256);
+        gather_dequant_hidden_fp16_batched_v2_kernel<<<dim3(gather_blocks_x, active_count), 256, 0, stream>>>(
+            hidden_ptr, hidden_scale_ptr,
+            packed_tok.data_ptr<int32_t>(),
+            d_base_offsets, d_active_counts,
+            t, max_M,
+            const_cast<__half*>(b_a_ptr));
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // Phase 2: batched GEMM1: G1^T[2I, M] = W13[2I, H] × A^T[H, M], for all active experts.
+    // A_i = w13_all[le_i], B_i = a_packed[i], C_i = g1_packed[i]
+    CUBLAS_CHECK(cublasGemmBatchedEx(
+        handle,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        2 * kIntermediate, max_M, kHidden,
+        &alpha,
+        d_A1, CUDA_R_16F, kHidden,
+        d_B1, CUDA_R_16F, kHidden,
+        &beta0,
+        d_C1, CUDA_R_16F, 2 * kIntermediate,
+        active_count,
+        gemm1_compute_type,
+        gemm1_algo));
+
+    // Phase 3: batched SwiGLU (one kernel launch for all active experts).
+    swiglu_rowscale_fp16_batched_kernel<<<dim3(max_M, active_count), 256, 0, stream>>>(
+        b_g1_ptr, max_M, d_active_counts,
+        const_cast<__half*>(b_c_fp16_ptr), b_c_scale_ptr);
+    CUDA_CHECK(cudaGetLastError());
+
+    // Phase 4: batched GEMM2: O^T[H, M] = W2[H, I] × C_scaled^T[I, M], for all active experts.
+    // A_i = w2_all[le_i], B_i = c_fp16_packed[i], C_i = o_packed[i]
+    CUBLAS_CHECK(cublasGemmBatchedEx(
+        handle,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        kHidden, max_M, kIntermediate,
+        &alpha,
+        d_A2, CUDA_R_16F, kIntermediate,
+        d_B2, CUDA_R_16F, kIntermediate,
+        &beta0,
+        d_C2, CUDA_R_16F, kHidden,
+        active_count,
+        gemm2_compute_type,
+        gemm2_algo));
+
+    // Phase 5: batched scatter-add — single kernel on main stream, no fan-out overhead.
+    if (active_count > 0) {
+        const int scatter_blocks_x = div_up(max_M * (kHidden / 4), 256);
+        scale_and_scatter_add_batched_v2_kernel<<<dim3(scatter_blocks_x, active_count), 256, 0, stream>>>(
+            b_o_ptr, b_c_scale_ptr,
+            packed_tok.data_ptr<int32_t>(),
+            packed_w.data_ptr<float>(),
+            d_base_offsets, d_active_counts,
+            max_M,
+            out_f32.data_ptr<float>());
+        CUDA_CHECK(cudaGetLastError());
+    }
+    } // end if (active_count > 0)
 
     auto out_bf16 = at::empty({t, kHidden}, bf16_opts);
     const int total_out = t * kHidden;
