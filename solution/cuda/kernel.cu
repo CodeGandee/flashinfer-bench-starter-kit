@@ -3,6 +3,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -80,6 +81,18 @@ void init_fp8_lut_once() {
 
 __device__ __forceinline__ float fp8_to_float(uint8_t x) {
     return kFp8Lut[x];
+}
+
+// Hardware FP8→half conversion (avoids LUT, uses native instruction on SM100)
+__device__ __forceinline__ __half fp8_to_half(uint8_t x) {
+    __half_raw hr = __nv_cvt_fp8_to_halfraw(x, __NV_E4M3);
+    return __half(hr);
+}
+
+// Vectorized: convert 2 FP8 values to half2 in one instruction
+__device__ __forceinline__ __half2 fp8x2_to_half2(uint16_t x) {
+    __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3);
+    return __half2(hr);
 }
 
 __device__ __forceinline__ void warp_argmax(float& best_val, int& best_idx) {
@@ -394,7 +407,7 @@ __global__ void dequant_w13_batched_kernel(
     }
 }
 
-// FP16 output version: FP8→FP16 is exact. Halves GEMM1 weight bandwidth.
+// FP16 output version: FP8→FP16 using hardware conversion. Halves GEMM1 weight bandwidth.
 __global__ void dequant_w13_batched_fp16_kernel(
     const uint8_t* __restrict__ w13_all_fp8,      // [E_local, 2I, H]
     const float* __restrict__ w13_all_scale,      // [E_local, 2I/128, H/128]
@@ -420,11 +433,12 @@ __global__ void dequant_w13_batched_fp16_kernel(
         const int o = row0 + r;
         const int h = col0 + lane * kVec;
         const int64_t base = expert_w13_base + static_cast<int64_t>(o) * kHidden + h;
-        const float f0 = fp8_to_float(w13_all_fp8[base + 0]) * s;
-        const float f1 = fp8_to_float(w13_all_fp8[base + 1]) * s;
-        const float f2 = fp8_to_float(w13_all_fp8[base + 2]) * s;
-        const float f3 = fp8_to_float(w13_all_fp8[base + 3]) * s;
-        // Write as two half2 for efficient 8-byte stores
+        const uint32_t fp8_4 = *reinterpret_cast<const uint32_t*>(w13_all_fp8 + base);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&fp8_4);
+        const float f0 = __half2float(fp8_to_half(b[0])) * s;
+        const float f1 = __half2float(fp8_to_half(b[1])) * s;
+        const float f2 = __half2float(fp8_to_half(b[2])) * s;
+        const float f3 = __half2float(fp8_to_half(b[3])) * s;
         __half2* h2_out = reinterpret_cast<__half2*>(w13_all_out + base);
         h2_out[0] = __float22half2_rn(make_float2(f0, f1));
         h2_out[1] = __float22half2_rn(make_float2(f2, f3));
@@ -491,7 +505,7 @@ __global__ void dequant_w2_batched_kernel(
     }
 }
 
-// FP16 output version of w2 dequant. FP8→FP16 exact, halves GEMM2 weight bandwidth.
+// FP16 output version of w2 dequant. FP8→FP16 using hardware conversion. Halves GEMM2 weight bandwidth.
 __global__ void dequant_w2_batched_fp16_kernel(
     const uint8_t* __restrict__ w2_all_fp8,       // [E_local, H, I]
     const float* __restrict__ w2_all_scale,       // [E_local, H/128, I/128]
@@ -517,10 +531,12 @@ __global__ void dequant_w2_batched_fp16_kernel(
         const int h = row0 + r;
         const int i = col0 + lane * kVec;
         const int64_t base = expert_w2_base + static_cast<int64_t>(h) * kIntermediate + i;
-        const float f0 = fp8_to_float(w2_all_fp8[base + 0]) * s;
-        const float f1 = fp8_to_float(w2_all_fp8[base + 1]) * s;
-        const float f2 = fp8_to_float(w2_all_fp8[base + 2]) * s;
-        const float f3 = fp8_to_float(w2_all_fp8[base + 3]) * s;
+        const uint32_t fp8_4 = *reinterpret_cast<const uint32_t*>(w2_all_fp8 + base);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&fp8_4);
+        const float f0 = __half2float(fp8_to_half(b[0])) * s;
+        const float f1 = __half2float(fp8_to_half(b[1])) * s;
+        const float f2 = __half2float(fp8_to_half(b[2])) * s;
+        const float f3 = __half2float(fp8_to_half(b[3])) * s;
         __half2* h2_out = reinterpret_cast<__half2*>(w2_all_out + base);
         h2_out[0] = __float22half2_rn(make_float2(f0, f1));
         h2_out[1] = __float22half2_rn(make_float2(f2, f3));
@@ -706,7 +722,8 @@ __global__ void scale_and_scatter_add_kernel(
 
 // Batched FP8→FP16 gather: one kernel covers all active experts.
 // Grid: dim3(div_up(max_M * kHidden/4, blockDim.x), active_count). Block: 256.
-// kHidden/4 = 1792 = 7 * 256, so a block always covers a single row (all threads share tok/scale).
+// kHidden/4 = 1792 = 7 * 256, so a block always covers a single row → broadcast valid.
+// Uses hardware FP8→half conversion and vector loads.
 __global__ void gather_dequant_hidden_fp16_batched_v2_kernel(
     const uint8_t* __restrict__ hidden_fp8,       // [T, H]
     const float* __restrict__ hidden_scale,        // [H/kBlock, T]
@@ -742,10 +759,13 @@ __global__ void gather_dequant_hidden_fp16_batched_v2_kernel(
     const int in_base  = tok * kHidden + base_h;
     const int64_t out_base = (int64_t)i * max_M * kHidden + (int64_t)row * kHidden + base_h;
 
-    const float f0 = fp8_to_float(hidden_fp8[in_base + 0]) * scale;
-    const float f1 = fp8_to_float(hidden_fp8[in_base + 1]) * scale;
-    const float f2 = fp8_to_float(hidden_fp8[in_base + 2]) * scale;
-    const float f3 = fp8_to_float(hidden_fp8[in_base + 3]) * scale;
+    // Load 4 FP8 bytes at once, use hardware conversion + float-precision scaling
+    const uint32_t fp8_4 = *reinterpret_cast<const uint32_t*>(hidden_fp8 + in_base);
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&fp8_4);
+    const float f0 = __half2float(fp8_to_half(bytes[0])) * scale;
+    const float f1 = __half2float(fp8_to_half(bytes[1])) * scale;
+    const float f2 = __half2float(fp8_to_half(bytes[2])) * scale;
+    const float f3 = __half2float(fp8_to_half(bytes[3])) * scale;
     __half2* out_ptr = reinterpret_cast<__half2*>(b_a_base + out_base);
     out_ptr[0] = __float22half2_rn(make_float2(f0, f1));
     out_ptr[1] = __float22half2_rn(make_float2(f2, f3));
@@ -1684,7 +1704,7 @@ at::Tensor kernel(
     for (int i = 0; i < active_count; ++i) {
         max_M_raw = std::max(max_M_raw, (int)ws.pinned_h_counts[active_experts[i]]);
     }
-    const int max_M = round_up(max_M_raw, gemm_n_align > 1 ? gemm_n_align : 16);
+    const int max_M = round_up(max_M_raw, gemm_n_align > 1 ? gemm_n_align : 8);
 
     // Grow packed buffers if needed.
     if (max_M > ws.max_M_batch || !ws.b_a_all.defined()) {
@@ -1755,20 +1775,54 @@ at::Tensor kernel(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // Phase 2: batched GEMM1: G1^T[2I, M] = W13[2I, H] × A^T[H, M], for all active experts.
-    // A_i = w13_all[le_i], B_i = a_packed[i], C_i = g1_packed[i]
-    CUBLAS_CHECK(cublasGemmBatchedEx(
-        handle,
-        CUBLAS_OP_T, CUBLAS_OP_N,
-        2 * kIntermediate, max_M, kHidden,
-        &alpha,
-        d_A1, CUDA_R_16F, kHidden,
-        d_B1, CUDA_R_16F, kHidden,
-        &beta0,
-        d_C1, CUDA_R_16F, 2 * kIntermediate,
-        active_count,
-        gemm1_compute_type,
-        gemm1_algo));
+    // Hybrid GEMM strategy: per-expert streams for large workloads (saves padding waste),
+    // batched GEMM for small/medium workloads (lower launch overhead).
+    const bool use_per_expert_gemm = (total_local_assignments > 8192);
+
+    if (use_per_expert_gemm) {
+        // Phase 2: per-expert GEMM1 on expert streams (overlap between experts)
+        CUDA_CHECK(cudaEventRecord(ws.pre_event, stream));
+        for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+            CUDA_CHECK(cudaStreamWaitEvent(ws.expert_streams[si], ws.pre_event, 0));
+        }
+        for (int i = 0; i < active_count; ++i) {
+            const int si = i % KernelWorkspace::kNumExpertStreams;
+            const int le = active_experts[i];
+            const int tk = ws.pinned_h_counts[le];
+            if (tk == 0) continue;
+            const __half* w_ptr = w13_all_half + static_cast<int64_t>(le) * w13_elems;
+            const __half* a_ptr_i = b_a_ptr + static_cast<int64_t>(i) * max_M * kHidden;
+            __half* g_ptr_i = const_cast<__half*>(b_g1_ptr + static_cast<int64_t>(i) * max_M * 2 * kIntermediate);
+            CUBLAS_CHECK(cublasGemmEx(ws.expert_cublas_handles[si],
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                2 * kIntermediate, tk, kHidden,
+                &alpha,
+                w_ptr, CUDA_R_16F, kHidden,
+                a_ptr_i, CUDA_R_16F, kHidden,
+                &beta0,
+                g_ptr_i, CUDA_R_16F, 2 * kIntermediate,
+                gemm1_compute_type,
+                gemm1_algo));
+        }
+        for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+            CUDA_CHECK(cudaEventRecord(ws.post_events[si], ws.expert_streams[si]));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ws.post_events[si], 0));
+        }
+    } else {
+        // Phase 2: batched GEMM1
+        CUBLAS_CHECK(cublasGemmBatchedEx(
+            handle,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            2 * kIntermediate, max_M, kHidden,
+            &alpha,
+            d_A1, CUDA_R_16F, kHidden,
+            d_B1, CUDA_R_16F, kHidden,
+            &beta0,
+            d_C1, CUDA_R_16F, 2 * kIntermediate,
+            active_count,
+            gemm1_compute_type,
+            gemm1_algo));
+    }
 
     // Phase 3: batched SwiGLU (one kernel launch for all active experts).
     swiglu_rowscale_fp16_batched_kernel<<<dim3(max_M, active_count), 256, 0, stream>>>(
@@ -1776,20 +1830,50 @@ at::Tensor kernel(
         const_cast<__half*>(b_c_fp16_ptr), b_c_scale_ptr);
     CUDA_CHECK(cudaGetLastError());
 
-    // Phase 4: batched GEMM2: O^T[H, M] = W2[H, I] × C_scaled^T[I, M], for all active experts.
-    // A_i = w2_all[le_i], B_i = c_fp16_packed[i], C_i = o_packed[i]
-    CUBLAS_CHECK(cublasGemmBatchedEx(
-        handle,
-        CUBLAS_OP_T, CUBLAS_OP_N,
-        kHidden, max_M, kIntermediate,
-        &alpha,
-        d_A2, CUDA_R_16F, kIntermediate,
-        d_B2, CUDA_R_16F, kIntermediate,
-        &beta0,
-        d_C2, CUDA_R_16F, kHidden,
-        active_count,
-        gemm2_compute_type,
-        gemm2_algo));
+    if (use_per_expert_gemm) {
+        // Phase 4: per-expert GEMM2 on expert streams
+        CUDA_CHECK(cudaEventRecord(ws.pre_event, stream));
+        for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+            CUDA_CHECK(cudaStreamWaitEvent(ws.expert_streams[si], ws.pre_event, 0));
+        }
+        for (int i = 0; i < active_count; ++i) {
+            const int si = i % KernelWorkspace::kNumExpertStreams;
+            const int le = active_experts[i];
+            const int tk = ws.pinned_h_counts[le];
+            if (tk == 0) continue;
+            const __half* w2_ptr = w2_all_half + static_cast<int64_t>(le) * w2_elems;
+            const __half* c_ptr_i = b_c_fp16_ptr + static_cast<int64_t>(i) * max_M * kIntermediate;
+            __half* o_ptr_i = const_cast<__half*>(b_o_ptr + static_cast<int64_t>(i) * max_M * kHidden);
+            CUBLAS_CHECK(cublasGemmEx(ws.expert_cublas_handles[si],
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                kHidden, tk, kIntermediate,
+                &alpha,
+                w2_ptr, CUDA_R_16F, kIntermediate,
+                c_ptr_i, CUDA_R_16F, kIntermediate,
+                &beta0,
+                o_ptr_i, CUDA_R_16F, kHidden,
+                gemm2_compute_type,
+                gemm2_algo));
+        }
+        for (int si = 0; si < KernelWorkspace::kNumExpertStreams; ++si) {
+            CUDA_CHECK(cudaEventRecord(ws.post_events[si], ws.expert_streams[si]));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ws.post_events[si], 0));
+        }
+    } else {
+        // Phase 4: batched GEMM2
+        CUBLAS_CHECK(cublasGemmBatchedEx(
+            handle,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            kHidden, max_M, kIntermediate,
+            &alpha,
+            d_A2, CUDA_R_16F, kIntermediate,
+            d_B2, CUDA_R_16F, kIntermediate,
+            &beta0,
+            d_C2, CUDA_R_16F, kHidden,
+            active_count,
+            gemm2_compute_type,
+            gemm2_algo));
+    }
 
     // Phase 5: batched scatter-add — single kernel on main stream, no fan-out overhead.
     if (active_count > 0) {
