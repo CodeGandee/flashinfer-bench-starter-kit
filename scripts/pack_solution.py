@@ -81,7 +81,7 @@ def pack_solution(output_path: Path = None) -> Path:
 
     # Write to output file
     if output_path is None:
-        output_path = PROJECT_ROOT / "solution.json"
+        output_path = PROJECT_ROOT / "packed_solution.json"
 
     output_path.write_text(solution.model_dump_json(indent=2))
     print(f"Solution packed: {output_path}")
