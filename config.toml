@@ -6,3 +6,4 @@ author = "IFKernel"              # Team/author name
 [build]
 language = "cuda"               # triton | cuda
 entry_point = "kernel.cu::kernel"            # Kernel function name
+destination_passing_style = false
