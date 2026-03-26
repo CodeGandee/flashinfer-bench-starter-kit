@@ -53,21 +53,12 @@ def pack_solution(output_path: Path = None) -> Path:
         raise FileNotFoundError(f"Source directory not found: {source_dir}")
 
     # Create build spec
-    #
-    # Note: for CUDA solutions we use the PyTorch C++ extension binding
-    # (see "CUDA Kernel Bindings" in README.md). This ensures that
-    # `solution/cuda/kernel.cu` can include <torch/extension.h> and
-    # expose a `PYBIND11_MODULE` without failing the TVM-FFI builder.
-    extra_kwargs = {}
-    if language == "cuda":
-        extra_kwargs["binding"] = "torch"
-    dps = build_config.get("destination_passing_style", False)
+    dps = build_config.get("destination_passing_style", True)
     spec = BuildSpec(
         language=language,
         target_hardware=["cuda"],
         entry_point=entry_point,
         destination_passing_style=dps,
-        **extra_kwargs,
     )
 
     # Pack the solution
@@ -81,7 +72,7 @@ def pack_solution(output_path: Path = None) -> Path:
 
     # Write to output file
     if output_path is None:
-        output_path = PROJECT_ROOT / "packed_solution.json"
+        output_path = PROJECT_ROOT / "solution.json"
 
     output_path.write_text(solution.model_dump_json(indent=2))
     print(f"Solution packed: {output_path}")
