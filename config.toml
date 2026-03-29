@@ -1,8 +1,9 @@
 [solution]
-name = "reference-sparse-attn"    # Solution name
-definition = "dsa_sparse_attention_h16_ckv512_kpe64_topk2048_ps64"
-author = "agent-system-dissect"
+name = "cuda-moe-tvm-v7"      # Solution name
+definition = "moe_fp8_block_scale_ds_routing_topk8_ng8_kg4_e32_h7168_i2048"          # Track: fused_moe | sparse_attention | gated_delta_net
+author = "IFKernel"              # Team/author name
 
 [build]
-language = "triton"               # triton | cuda
-entry_point = "kernel.py::kernel" # Entry point (file::symbol)
+language = "cuda"               # triton | cuda
+entry_point = "kernel.cu::kernel"            # Kernel function name
+destination_passing_style = false
