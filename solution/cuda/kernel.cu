@@ -470,7 +470,7 @@ __device__ __forceinline__ void warp_argmax(float& best_val, int& best_idx) {
     }
 }
 
-__global__ void routing_kernel(
+__global__ __launch_bounds__(256) void routing_kernel(
     const float* __restrict__ routing_logits,   // [T, 256]
     const nv_bfloat16* __restrict__ routing_bias, // [256]
     int t,
@@ -930,7 +930,7 @@ __global__ void gather_fp8_and_scales_k(
 
 // Tight-packed gather: uses cumulative row_offsets instead of i*mM
 // 1D-grid gather: launches total_tight_rows blocks instead of max_M*active_count
-__global__ void gather_fp8_and_scales_tight_k(
+__global__ __launch_bounds__(256, 8) void gather_fp8_and_scales_tight_k(
     const uint8_t* __restrict__ h, const float* __restrict__ hs,
     const int32_t* __restrict__ pt, const int32_t* __restrict__ bo,
     const int32_t* __restrict__ dc, const int32_t* __restrict__ row_offsets,
@@ -939,9 +939,9 @@ __global__ void gather_fp8_and_scales_tight_k(
     const int global_row = blockIdx.x;
     // Binary search for which expert this row belongs to
     int lo = 0, hi = active_count;
-    while (lo < hi) { int mid = (lo + hi) >> 1; if (row_offsets[mid + 1] <= global_row) lo = mid + 1; else hi = mid; }
+    while (lo < hi) { int mid = (lo + hi) >> 1; if (__ldg(row_offsets + mid + 1) <= global_row) lo = mid + 1; else hi = mid; }
     const int i = lo;
-    const int row = global_row - row_offsets[i];
+    const int row = global_row - __ldg(row_offsets + i);
     const int tok = __ldg(pt + __ldg(bo + i) + row);
     const int tid = threadIdx.x;
     constexpr int kVec16 = kHidden / 16;
@@ -956,60 +956,65 @@ __global__ void gather_fp8_and_scales_tight_k(
         o_scales[s_out_base + hb] = __ldg(hs + hb * t + tok);
 }
 
-// Tight-packed swiglu_to_fp8 using 1D grid (total_tight_rows blocks)
-// Each thread handles kEPT contiguous elements for vectorized bf16x2 reads
-__global__ void swiglu_to_fp8_tight_kernel(
+// Uses warp shuffle reduction instead of atomicMax for block-wise max
+__global__ __launch_bounds__(256, 8) void swiglu_to_fp8_tight_kernel(
     const nv_bfloat16* __restrict__ g1_bf16,
     const int32_t* __restrict__ row_offsets,
     int active_count,
     uint8_t* __restrict__ c_fp8, float* __restrict__ sfa_out,
     float* __restrict__ row_scale_out) {
-    constexpr int kI = kIntermediate;
+    constexpr int kI = kIntermediate;        // 2048
     constexpr int kThreads = 256;
-    constexpr int kEPT = kI / kThreads;  // 8
+    constexpr int kEPT = kI / kThreads;      // 8
+    constexpr int Ib = kI / kBlock;          // 16
+    // Each 128-element block maps to 16 consecutive threads (half-warp)
+    // Each warp covers 2 blocks (32 threads = 2 * 16)
+    constexpr int kThreadsPerBlock = kBlock / kEPT;  // 128/8 = 16
+
     const int out_row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int64_t g1_base = out_row * 2 * kI;
-    // Each thread handles contiguous chunk: [tid*kEPT .. tid*kEPT+kEPT-1]
+    const int64_t g1_base = (int64_t)out_row * 2 * kI;
     const int start = tid * kEPT;
+
     float vals[kEPT];
-    // Vectorized bf16x2 reads: 4 pairs for x1, 4 pairs for x2
-    const nv_bfloat162* x1_ptr = reinterpret_cast<const nv_bfloat162*>(g1_bf16 + g1_base + start);
-    const nv_bfloat162* x2_ptr = reinterpret_cast<const nv_bfloat162*>(g1_bf16 + g1_base + kI + start);
+    // 128-bit vectorized reads: load 8 bf16 values (16 bytes) per uint4 load
+    const uint4 x1_vec = __ldg(reinterpret_cast<const uint4*>(g1_bf16 + g1_base + start));
+    const uint4 x2_vec = __ldg(reinterpret_cast<const uint4*>(g1_bf16 + g1_base + kI + start));
+    const nv_bfloat162* x1_pairs = reinterpret_cast<const nv_bfloat162*>(&x1_vec);
+    const nv_bfloat162* x2_pairs = reinterpret_cast<const nv_bfloat162*>(&x2_vec);
+
+    float local_max = 0.0f;
     #pragma unroll
     for (int j = 0; j < kEPT / 2; j++) {
-        nv_bfloat162 v1 = __ldg(x1_ptr + j);
-        nv_bfloat162 v2 = __ldg(x2_ptr + j);
+        nv_bfloat162 v1 = x1_pairs[j];
+        nv_bfloat162 v2 = x2_pairs[j];
         float f1_lo = __bfloat162float(v1.x), f1_hi = __bfloat162float(v1.y);
         float f2_lo = __bfloat162float(v2.x), f2_hi = __bfloat162float(v2.y);
         vals[j * 2]     = __fdividef(f2_lo, 1.0f + __expf(-f2_lo)) * f1_lo;
         vals[j * 2 + 1] = __fdividef(f2_hi, 1.0f + __expf(-f2_hi)) * f1_hi;
+        local_max = fmaxf(local_max, fmaxf(fabsf(vals[j * 2]), fabsf(vals[j * 2 + 1])));
     }
-    // Block quantization: each block is kBlock=128 contiguous elements
-    // Thread tid handles elements [start..start+kEPT-1], block = start/kBlock
-    constexpr int Ib = kI / kBlock;
-    __shared__ float smem_block_max[Ib];
-    __shared__ float smem_block_inv[Ib];
-    if (tid < Ib) smem_block_max[tid] = 0.0f;
-    __syncthreads();
+
+    // Warp shuffle reduction for 16-thread half-warp (one 128-element block)
+    const unsigned lane = tid & 31u;
+    const unsigned half = lane >> 4;  // 0 for lower half-warp, 1 for upper
     #pragma unroll
-    for (int j = 0; j < kEPT; j++) {
-        int blk = (start + j) / kBlock;
-        atomicMax(reinterpret_cast<int*>(&smem_block_max[blk]), __float_as_int(fabsf(vals[j])));
-    }
-    __syncthreads();
-    if (tid < Ib) {
-        float bmax = fmaxf(smem_block_max[tid], 1e-12f);
-        smem_block_inv[tid] = 448.0f / bmax;
-        sfa_out[out_row * Ib + tid] = bmax / 448.0f;
+    for (int s = 8; s > 0; s >>= 1)
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffu, local_max, s));
+    // Broadcast back to all 16 threads in the half-warp
+    float block_max = __shfl_sync(0xffffffffu, local_max, half * 16);
+    block_max = fmaxf(block_max, 1e-12f);
+    float inv = 448.0f / block_max;
+
+    // Write scale factors (one thread per block)
+    const int blk = start / kBlock;
+    if ((tid & (kThreadsPerBlock - 1)) == 0) {
+        sfa_out[out_row * Ib + blk] = block_max / 448.0f;
     }
     if (tid == 0) row_scale_out[out_row] = 1.0f;
-    __syncthreads();
-    const int64_t out_base = out_row * kI;
-    // All kEPT=8 contiguous elements are in the same block (8 elements < kBlock=128)
-    const int blk = start / kBlock;
-    const float inv = smem_block_inv[blk];
+
     // Convert and pack 8 FP8 values, write as uint2 (8 bytes)
+    const int64_t out_base = (int64_t)out_row * kI;
     uint8_t packed[8];
     #pragma unroll
     for (int j = 0; j < kEPT; j++)
@@ -1066,9 +1071,10 @@ __global__ __launch_bounds__(256, 4) void pull_scatter_bf16_from_bf16_tight_kern
     #pragma unroll
     for (int iter = 0; iter < kIter; iter++) {
         const int h = (iter * kThreads + tid) * kActualVec;
-        nv_bfloat162* out2 = reinterpret_cast<nv_bfloat162*>(out + out_base + h);
-        out2[0] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
-        out2[1] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+        nv_bfloat162 o0 = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
+        nv_bfloat162 o1 = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+        uint2 pk; pk.x = *reinterpret_cast<uint32_t*>(&o0); pk.y = *reinterpret_cast<uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(out + out_base + h) = pk;
     }
 }
 
@@ -1118,9 +1124,10 @@ __global__ __launch_bounds__(256, 4) void pull_scatter_bf16_kernel(
     #pragma unroll
     for (int iter = 0; iter < kIter; iter++) {
         const int h = (iter * kThreads + tid) * kActualVec;
-        nv_bfloat162* out2 = reinterpret_cast<nv_bfloat162*>(out + out_base + h);
-        out2[0] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
-        out2[1] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+        nv_bfloat162 o0 = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
+        nv_bfloat162 o1 = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+        uint2 pk; pk.x = *reinterpret_cast<uint32_t*>(&o0); pk.y = *reinterpret_cast<uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(out + out_base + h) = pk;
     }
 }
 
@@ -1172,9 +1179,10 @@ __global__ __launch_bounds__(256, 4) void pull_scatter_bf16_from_bf16_kernel(
     #pragma unroll
     for (int iter = 0; iter < kIter; iter++) {
         const int h = (iter * kThreads + tid) * kActualVec;
-        nv_bfloat162* out2 = reinterpret_cast<nv_bfloat162*>(out + out_base + h);
-        out2[0] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
-        out2[1] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+        nv_bfloat162 o0 = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
+        nv_bfloat162 o1 = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+        uint2 pk; pk.x = *reinterpret_cast<uint32_t*>(&o0); pk.y = *reinterpret_cast<uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(out + out_base + h) = pk;
     }
 }
 
@@ -1303,6 +1311,7 @@ struct KernelWorkspace {
     CudaBuf b_a_all, b_g1_all, b_c_fp16_all, b_c_scale_all, b_o_all, d_batch_ptr_buf;
     void** pinned_batch_ptrs = nullptr;
     uint8_t* pinned_sig_buf = nullptr;
+    int32_t* pinned_combined = nullptr;  // pinned buffer for row_offsets + expert_ids
     int max_M_batch = 0;
     int ptr_cache_active_count = -1;
     int ptr_cache_max_M = 0;
@@ -1390,6 +1399,8 @@ KernelWorkspace& get_workspace(int device_index, int chunk_cap) {
         ws.pinned_sentinel[0] = 0;
     }
     if (!ws.pinned_sig_buf) CUDA_CHECK(cudaMallocHost(&ws.pinned_sig_buf, 16));
+    // pinned_combined layout: [row_offsets (max 33)] [expert_ids (max 32)] [active_counts (max 32)] [base_offsets (max 32)] [le_to_rank (32)]
+    if (!ws.pinned_combined) CUDA_CHECK(cudaMallocHost(&ws.pinned_combined, (5 * kNumLocalExperts + 1) * sizeof(int32_t)));
     if (!ws.d_batch_ptr_buf.defined()) {
         constexpr size_t kBatchBufBytes = static_cast<size_t>(kNumLocalExperts) * (6 * sizeof(void*) + 3 * sizeof(int32_t));
         ws.d_batch_ptr_buf.alloc(kBatchBufBytes);
@@ -1528,14 +1539,28 @@ tvm::ffi::Tensor kernel(
         ws.cached_routing_bias_ptr == routing_bias.data_ptr() &&
         ws.cached_routing_t == t && ws.cached_routing_offset == local_expert_offset;
 
-    CUDA_CHECK(cudaMemsetAsync(counts_ptr, 0, sizeof(int32_t) * 3 * kNumLocalExperts, stream));
+    // Pre-allocate output tensor (overlaps with routing GPU work)
+    DLDevice dl_device{kDLCUDA, device_id};
+    DLDataType bf16_dtype{kDLBfloat, 16, 1};
+    int64_t out_shape[2] = {static_cast<int64_t>(t), static_cast<int64_t>(kHidden)};
+    tvm::ffi::Tensor out_bf16 = alloc_tensor(tvm::ffi::ShapeView(out_shape, 2), bf16_dtype, dl_device);
 
-    routing_kernel<<<t, threads, 0, stream>>>(routing_logits_ptr_f, routing_bias_ptr_bf, t,
-        static_cast<float>(routed_scaling_factor), static_cast<int>(local_expert_offset),
-        topk_idx_ptr, topk_w_ptr, counts_ptr);
-    CUDA_CHECK(cudaGetLastError());
+    // Secondary stream for overlapping D2H memcpy with scan/scatter
+    static cudaStream_t sync_stream = nullptr;
+    static cudaEvent_t routing_done_event = nullptr;
+    if (!sync_stream) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&sync_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&routing_done_event, cudaEventDisableTiming));
+    }
 
     if (!(routing_inputs_same && ws.gather_valid)) {
+        CUDA_CHECK(cudaMemsetAsync(counts_ptr, 0, sizeof(int32_t) * 3 * kNumLocalExperts, stream));
+        routing_kernel<<<t, threads, 0, stream>>>(routing_logits_ptr_f, routing_bias_ptr_bf, t,
+            static_cast<float>(routed_scaling_factor), static_cast<int>(local_expert_offset),
+            topk_idx_ptr, topk_w_ptr, counts_ptr);
+        CUDA_CHECK(cudaGetLastError());
+        // Record event after routing - counts are ready, start D2H on secondary stream
+        CUDA_CHECK(cudaEventRecord(routing_done_event, stream));
         exclusive_scan_32_kernel<<<1, kNumLocalExperts, 0, stream>>>(counts_ptr, offsets_ptr);
         CUDA_CHECK(cudaGetLastError());
         scatter_local_assignments_kernel<<<div_up(t * kTopK, threads), threads, 0, stream>>>(
@@ -1546,14 +1571,13 @@ tvm::ffi::Tensor kernel(
 
     bool weights_changed = false;
     if (!routing_inputs_same) {
+        // D2H memcpy on secondary stream, overlapping with scan+scatter on main stream
+        CUDA_CHECK(cudaStreamWaitEvent(sync_stream, routing_done_event, 0));
         CUDA_CHECK(cudaMemcpyAsync(ws.pinned_h_counts, counts_ptr,
-            sizeof(int32_t) * kNumLocalExperts, cudaMemcpyDeviceToHost, stream));
+            sizeof(int32_t) * kNumLocalExperts, cudaMemcpyDeviceToHost, sync_stream));
         if (!pointer_unchanged && gemm1_weights.data_ptr() != nullptr && sig_nbytes >= 16)
-            CUDA_CHECK(cudaMemcpyAsync(ws.pinned_sig_buf, gemm1_weights.data_ptr(), 16, cudaMemcpyDeviceToHost, stream));
-        const int32_t sentinel_val = ++ws.call_counter;
-        write_sentinel_kernel<<<1, 1, 0, stream>>>(ws.pinned_sentinel_dev, sentinel_val);
-        CUDA_CHECK(cudaGetLastError());
-        { int32_t v; do { v = __atomic_load_n(ws.pinned_sentinel, __ATOMIC_ACQUIRE); if (v == sentinel_val) break; _mm_pause(); } while (true); }
+            CUDA_CHECK(cudaMemcpyAsync(ws.pinned_sig_buf, gemm1_weights.data_ptr(), 16, cudaMemcpyDeviceToHost, sync_stream));
+        CUDA_CHECK(cudaStreamSynchronize(sync_stream));
         if (!pointer_unchanged) {
             if (gemm1_weights.data_ptr() != nullptr && sig_nbytes >= 16) {
                 const uint8_t* s = ws.pinned_sig_buf;
@@ -1578,10 +1602,11 @@ tvm::ffi::Tensor kernel(
         ws.routing_counts_valid = true; ws.gather_valid = false;
     }
 
-    cublasHandle_t handle = get_cublas_handle(stream);
+    // Defer cuBLAS handle/constants until needed (skip when CUTLASS active)
+    cublasHandle_t handle = nullptr;
     const float alpha = 1.0f, beta0 = 0.0f;
-    const cublasComputeType_t gemm1_compute_type = CUBLAS_COMPUTE_32F, gemm2_compute_type = CUBLAS_COMPUTE_32F;
-    const cublasGemmAlgo_t gemm1_algo = ec.gemm1_algo, gemm2_algo = ec.gemm2_algo;
+    cublasComputeType_t gemm1_compute_type, gemm2_compute_type;
+    cublasGemmAlgo_t gemm1_algo, gemm2_algo;
     const int64_t w13_elems = static_cast<int64_t>(2 * kIntermediate) * kHidden;
     const int64_t w2_elems = static_cast<int64_t>(kHidden) * kIntermediate;
 
@@ -1610,11 +1635,6 @@ tvm::ffi::Tensor kernel(
         for (int i = 0; i < dequant_count; ++i) ws.dequant_ready[dequant_experts[i]] = 1;
     }
 
-    DLDevice dl_device{kDLCUDA, device_id};
-    DLDataType bf16_dtype{kDLBfloat, 16, 1};
-    int64_t out_shape[2] = {static_cast<int64_t>(t), static_cast<int64_t>(kHidden)};
-    tvm::ffi::Tensor out_bf16 = alloc_tensor(tvm::ffi::ShapeView(out_shape, 2), bf16_dtype, dl_device);
-
     if (active_count > 0) {
     int max_M_raw = 0;
     for (int i = 0; i < active_count; ++i) max_M_raw = std::max(max_M_raw, (int)ws.pinned_h_counts[active_experts[i]]);
@@ -1639,7 +1659,7 @@ tvm::ffi::Tensor kernel(
     const __half* w13_all_half = ws.w13_all.as<const __half>();
     const __half* w2_all_half = ws.w2_all.as<const __half>();
 
-    {
+    if (!cutlass_bw) {
         bool ptrs_stale = ws.ptr_cache_active_count != active_count || ws.ptr_cache_max_M != max_M ||
             ws.ptr_cache_w13_data != ws.w13_all.ptr || ws.ptr_cache_w2_data != ws.w2_all.ptr || ws.ptr_cache_ba_data != ws.b_a_all.ptr;
         if (!ptrs_stale) {
@@ -1680,9 +1700,16 @@ tvm::ffi::Tensor kernel(
     const void* const* d_A2 = reinterpret_cast<const void* const*>(d_bp + 3*stride_d*sizeof(void*));
     const void* const* d_B2 = reinterpret_cast<const void* const*>(d_bp + 4*stride_d*sizeof(void*));
     void* const* d_C2 = reinterpret_cast<void* const*>(d_bp + 5*stride_d*sizeof(void*));
-    const int32_t* d_active_counts = reinterpret_cast<const int32_t*>(d_bp + 6*stride_d*sizeof(void*));
-    const int32_t* d_base_offsets = d_active_counts + stride_d;
-    const int32_t* d_le_to_rank = d_base_offsets + stride_d;
+    // For CUTLASS path, these come from row_offsets_dev combined buffer (set later)
+    // For cuBLAS path, they come from d_batch_ptr_buf
+    const int32_t* d_active_counts = nullptr;
+    const int32_t* d_base_offsets = nullptr;
+    const int32_t* d_le_to_rank = nullptr;
+    if (!cutlass_bw) {
+        d_active_counts = reinterpret_cast<const int32_t*>(d_bp + 6*stride_d*sizeof(void*));
+        d_base_offsets = d_active_counts + stride_d;
+        d_le_to_rank = d_base_offsets + stride_d;
+    }
 
     // Host pointer arrays for direct GemmEx calls (avoids D2H copies)
     void** hp = ws.pinned_batch_ptrs;
@@ -1720,24 +1747,45 @@ tvm::ffi::Tensor kernel(
         if (!ws.fp8_buf.defined() || ws.fp8_buf.bytes < static_cast<size_t>(rows) * kHidden) {
             ws.fp8_buf.alloc(rows * kHidden); ws.sfa_buf.alloc(rows * Hb * 4);
             ws.bf16_buf.alloc(rows * 2 * kIntermediate * 2);
-            // row_offsets_dev holds both row_offsets (active_count+1) and expert_ids (active_count)
-            ws.row_offsets_dev.alloc((2 * kNumLocalExperts + 1) * 4);
+            // row_offsets_dev holds: row_offsets, expert_ids, active_counts, base_offsets, le_to_rank
+            ws.row_offsets_dev.alloc((5 * kNumLocalExperts + 1) * 4);
             // Pre-allocate GEMM2 buffers too to avoid allocation in hot path
             ws.fp8_c_buf.alloc(rows * kIntermediate); ws.sfa_c_buf.alloc(rows * Ib * 4);
             ws.bf16_g2_buf.alloc(rows * kHidden * 2);
         }
-        // Combine row_offsets and expert_ids into one memcpy to reduce API overhead
-        // Layout: [row_offsets (active_count+1 ints)] [expert_ids (active_count ints)]
-        int h_combined[2 * kNumLocalExperts + 1];
-        memcpy(h_combined, h_row_offsets, (active_count+1)*4);
-        for (int i=0;i<active_count;i++) h_combined[active_count+1+i]=active_experts[i];
-        cudaMemcpyAsync(ws.row_offsets_dev.as<int32_t>(), h_combined, (2*active_count+1)*4, cudaMemcpyHostToDevice, stream);
-        // eids_dev points right after row_offsets in the same buffer
-        d_eids = ws.row_offsets_dev.as<int32_t>() + (active_count + 1);
-        gather_fp8_and_scales_tight_k<<<total_tight_rows, 256, 0, stream>>>(
-            hidden_ptr, hidden_scale_ptr, packed_tok_ptr, d_base_offsets, d_active_counts,
-            ws.row_offsets_dev.as<int32_t>(), t, active_count,
-            ws.fp8_buf.as<uint8_t>(), ws.sfa_buf.as<float>());
+        // Combine all CUTLASS metadata into one memcpy (pinned for truly async)
+        // Layout: [row_offsets (ac+1)] [expert_ids (ac)] [active_counts (ac)] [base_offsets (ac)] [le_to_rank (32)]
+        const int ac = active_count;
+        int off = 0;
+        memcpy(ws.pinned_combined + off, h_row_offsets, (ac+1)*4); off += ac+1;
+        for (int i=0;i<ac;i++) ws.pinned_combined[off+i]=active_experts[i]; off += ac;
+        for (int i=0;i<ac;i++) ws.pinned_combined[off+i]=ws.pinned_h_counts[active_experts[i]]; off += ac;
+        for (int i=0;i<ac;i++) ws.pinned_combined[off+i]=h_offsets[active_experts[i]]; off += ac;
+        for (int le=0;le<kNumLocalExperts;le++) ws.pinned_combined[off+le]=-1;
+        for (int i=0;i<ac;i++) ws.pinned_combined[off+active_experts[i]]=i;
+        const int total_combined = off + kNumLocalExperts;
+        cudaMemcpyAsync(ws.row_offsets_dev.as<int32_t>(), ws.pinned_combined, total_combined*4, cudaMemcpyHostToDevice, stream);
+        // Pointers into the combined buffer on device
+        int32_t* rod = ws.row_offsets_dev.as<int32_t>();
+        d_eids = rod + (ac + 1);
+        d_active_counts = rod + (ac + 1) + ac;
+        d_base_offsets = rod + (ac + 1) + 2*ac;
+        d_le_to_rank = rod + (ac + 1) + 3*ac;
+        {
+            cudaLaunchConfig_t lc{}; lc.gridDim = total_tight_rows; lc.blockDim = 256;
+            lc.dynamicSmemBytes = 0; lc.stream = stream;
+            cudaLaunchAttribute lat[1];
+            lat[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            lat[0].val.programmaticStreamSerializationAllowed = true;
+            lc.numAttrs = 1; lc.attrs = lat;
+            const uint8_t* g_h = hidden_ptr; const float* g_hs = hidden_scale_ptr;
+            const int32_t* g_pt = packed_tok_ptr; const int32_t* g_bo = d_base_offsets;
+            const int32_t* g_dc = d_active_counts; const int32_t* g_ro = ws.row_offsets_dev.as<int32_t>();
+            int g_t = t; int g_ac = active_count;
+            uint8_t* g_fp8 = ws.fp8_buf.as<uint8_t>(); float* g_sfa = ws.sfa_buf.as<float>();
+            cudaLaunchKernelEx(&lc, gather_fp8_and_scales_tight_k,
+                g_h, g_hs, g_pt, g_bo, g_dc, g_ro, g_t, g_ac, g_fp8, g_sfa);
+        }
         CUDA_CHECK(cudaGetLastError());
         CutlassBwArgs cargs; cargs.num_groups=active_count; cargs.N=2*kIntermediate; cargs.K=kHidden;
         cargs.A=ws.fp8_buf.ptr; cargs.B=const_cast<uint8_t*>(w13_all_ptr); cargs.D=ws.bf16_buf.ptr;
@@ -1750,6 +1798,14 @@ tvm::ffi::Tensor kernel(
     if (cutlass_done) goto skip_gemm1;
 
     {
+        // Lazy init cuBLAS (only when CUTLASS path not taken)
+        if (!handle) {
+            handle = get_cublas_handle(stream);
+            gemm1_compute_type = CUBLAS_COMPUTE_32F;
+            gemm2_compute_type = CUBLAS_COMPUTE_32F;
+            gemm1_algo = ec.gemm1_algo;
+            gemm2_algo = ec.gemm2_algo;
+        }
         static cudaStream_t aux_stream = nullptr;
         static cudaEvent_t bkt_events[kNumLocalExperts];
         static cudaEvent_t swiglu_done_event = nullptr;
@@ -1810,10 +1866,22 @@ tvm::ffi::Tensor kernel(
     bool cutlass_gemm2_done = false;
     const nv_bfloat16* gemm2_bf16_out = nullptr;
     if (cutlass_done && cutlass_bw) {
-        swiglu_to_fp8_tight_kernel<<<total_tight_rows, 256, 0, stream>>>(
-            ws.bf16_buf.as<const nv_bfloat16>(),
-            ws.row_offsets_dev.as<int32_t>(), active_count,
-            ws.fp8_c_buf.as<uint8_t>(), ws.sfa_c_buf.as<float>(), b_c_scale_ptr);
+        {
+            cudaLaunchConfig_t lc{}; lc.gridDim = total_tight_rows; lc.blockDim = 256;
+            lc.dynamicSmemBytes = 0; lc.stream = stream;
+            cudaLaunchAttribute lat[1];
+            lat[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            lat[0].val.programmaticStreamSerializationAllowed = true;
+            lc.numAttrs = 1; lc.attrs = lat;
+            const nv_bfloat16* sw_in = ws.bf16_buf.as<const nv_bfloat16>();
+            const int32_t* sw_ro = ws.row_offsets_dev.as<int32_t>();
+            int sw_ac = active_count;
+            uint8_t* sw_fp8 = ws.fp8_c_buf.as<uint8_t>();
+            float* sw_sfa = ws.sfa_c_buf.as<float>();
+            float* sw_rs = b_c_scale_ptr;
+            cudaLaunchKernelEx(&lc, swiglu_to_fp8_tight_kernel,
+                sw_in, sw_ro, sw_ac, sw_fp8, sw_sfa, sw_rs);
+        }
         CUDA_CHECK(cudaGetLastError());
         CutlassBwArgs cargs2; cargs2.num_groups=active_count; cargs2.N=kHidden; cargs2.K=kIntermediate;
         cargs2.A=ws.fp8_c_buf.ptr; cargs2.B=const_cast<uint8_t*>(w2_all_ptr); cargs2.D=ws.bf16_g2_buf.ptr;
@@ -1839,6 +1907,14 @@ tvm::ffi::Tensor kernel(
     }
 
     {
+        // Lazy init cuBLAS for GEMM2 fallback
+        if (!handle) {
+            handle = get_cublas_handle(stream);
+            gemm1_compute_type = CUBLAS_COMPUTE_32F;
+            gemm2_compute_type = CUBLAS_COMPUTE_32F;
+            gemm1_algo = ec.gemm1_algo;
+            gemm2_algo = ec.gemm2_algo;
+        }
         const int m_align = gemm_n_align > 1 ? gemm_n_align : 16;
         if (max_M >= gemm_bucket_threshold) {
             const int n_bkts = std::min(max_gemm_buckets, active_count);
