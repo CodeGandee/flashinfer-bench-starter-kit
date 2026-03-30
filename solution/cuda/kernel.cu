@@ -1320,12 +1320,7 @@ struct KernelWorkspace {
     void* ptr_cache_ba_data  = nullptr;
     std::array<int32_t, kNumLocalExperts> ptr_cache_experts{};
     std::array<int32_t, kNumLocalExperts> ptr_cache_counts{};
-    const void* cached_routing_logits_ptr = nullptr;
-    const void* cached_routing_bias_ptr   = nullptr;
-    int cached_routing_t = -1;
-    int64_t cached_routing_offset = -1;
-    bool routing_counts_valid = false;
-    bool gather_valid = false;
+    // Input caching removed - always recompute routing and gather
     // CUTLASS blockwise FP8
     CudaBuf fp8_buf, sfa_buf, bf16_buf, indptr_dev, eids_dev, row_offsets_dev;
     CudaBuf fp8_c_buf, sfa_c_buf, bf16_g2_buf;
@@ -1534,11 +1529,6 @@ tvm::ffi::Tensor kernel(
         ws.cached_w2_ptr == gemm2_weights.data_ptr() && ws.cached_s2_ptr == gemm2_weights_scale.data_ptr();
     const size_t sig_nbytes = static_cast<size_t>(kNumLocalExperts) * 2 * kIntermediate * kHidden;
 
-    const bool routing_inputs_same = ws.routing_counts_valid && pointer_unchanged &&
-        ws.cached_routing_logits_ptr == routing_logits.data_ptr() &&
-        ws.cached_routing_bias_ptr == routing_bias.data_ptr() &&
-        ws.cached_routing_t == t && ws.cached_routing_offset == local_expert_offset;
-
     // Pre-allocate output tensor (overlaps with routing GPU work)
     DLDevice dl_device{kDLCUDA, device_id};
     DLDataType bf16_dtype{kDLBfloat, 16, 1};
@@ -1553,24 +1543,22 @@ tvm::ffi::Tensor kernel(
         CUDA_CHECK(cudaEventCreateWithFlags(&routing_done_event, cudaEventDisableTiming));
     }
 
-    if (!(routing_inputs_same && ws.gather_valid)) {
-        CUDA_CHECK(cudaMemsetAsync(counts_ptr, 0, sizeof(int32_t) * 3 * kNumLocalExperts, stream));
-        routing_kernel<<<t, threads, 0, stream>>>(routing_logits_ptr_f, routing_bias_ptr_bf, t,
-            static_cast<float>(routed_scaling_factor), static_cast<int>(local_expert_offset),
-            topk_idx_ptr, topk_w_ptr, counts_ptr);
-        CUDA_CHECK(cudaGetLastError());
-        // Record event after routing - counts are ready, start D2H on secondary stream
-        CUDA_CHECK(cudaEventRecord(routing_done_event, stream));
-        exclusive_scan_32_kernel<<<1, kNumLocalExperts, 0, stream>>>(counts_ptr, offsets_ptr);
-        CUDA_CHECK(cudaGetLastError());
-        scatter_local_assignments_kernel<<<div_up(t * kTopK, threads), threads, 0, stream>>>(
-            topk_idx_ptr, topk_w_ptr, t, static_cast<int>(local_expert_offset),
-            offsets_ptr, cursors_ptr, packed_tok_ptr, packed_w_ptr, packed_invrow_ptr);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    CUDA_CHECK(cudaMemsetAsync(counts_ptr, 0, sizeof(int32_t) * 3 * kNumLocalExperts, stream));
+    routing_kernel<<<t, threads, 0, stream>>>(routing_logits_ptr_f, routing_bias_ptr_bf, t,
+        static_cast<float>(routed_scaling_factor), static_cast<int>(local_expert_offset),
+        topk_idx_ptr, topk_w_ptr, counts_ptr);
+    CUDA_CHECK(cudaGetLastError());
+    // Record event after routing - counts are ready, start D2H on secondary stream
+    CUDA_CHECK(cudaEventRecord(routing_done_event, stream));
+    exclusive_scan_32_kernel<<<1, kNumLocalExperts, 0, stream>>>(counts_ptr, offsets_ptr);
+    CUDA_CHECK(cudaGetLastError());
+    scatter_local_assignments_kernel<<<div_up(t * kTopK, threads), threads, 0, stream>>>(
+        topk_idx_ptr, topk_w_ptr, t, static_cast<int>(local_expert_offset),
+        offsets_ptr, cursors_ptr, packed_tok_ptr, packed_w_ptr, packed_invrow_ptr);
+    CUDA_CHECK(cudaGetLastError());
 
     bool weights_changed = false;
-    if (!routing_inputs_same) {
+    {
         // D2H memcpy on secondary stream, overlapping with scan+scatter on main stream
         CUDA_CHECK(cudaStreamWaitEvent(sync_stream, routing_done_event, 0));
         CUDA_CHECK(cudaMemcpyAsync(ws.pinned_h_counts, counts_ptr,
@@ -1596,10 +1584,6 @@ tvm::ffi::Tensor kernel(
             ws.cached_w2_ptr = gemm2_weights.data_ptr(); ws.cached_s2_ptr = gemm2_weights_scale.data_ptr();
         }
         if (weights_changed) { ws.dequant_ready.fill(0); ws.w2_dequant_ready.fill(0); }
-        ws.cached_routing_logits_ptr = routing_logits.data_ptr();
-        ws.cached_routing_bias_ptr = routing_bias.data_ptr();
-        ws.cached_routing_t = t; ws.cached_routing_offset = local_expert_offset;
-        ws.routing_counts_valid = true; ws.gather_valid = false;
     }
 
     // Defer cuBLAS handle/constants until needed (skip when CUTLASS active)
@@ -1648,7 +1632,6 @@ tvm::ffi::Tensor kernel(
         ws.b_c_fp16_all.alloc(static_cast<size_t>(rows) * kIntermediate * 2);
         ws.b_c_scale_all.alloc(static_cast<size_t>(rows) * 4);
         ws.b_o_all.alloc(static_cast<size_t>(rows) * kHidden * 2);
-        ws.gather_valid = false;
     }
 
     const __half* b_a_ptr = ws.b_a_all.as<const __half>();
@@ -1720,12 +1703,11 @@ tvm::ffi::Tensor kernel(
     void* const* h_B2 = hp + 4*stride_d;
     void* const* h_C2 = hp + 5*stride_d;
 
-    if (!cutlass_bw && active_count > 0 && !(routing_inputs_same && ws.gather_valid)) {
+    if (!cutlass_bw && active_count > 0) {
         const int gather_blocks_x = div_up(max_M * (kHidden / 8), 256);
         gather_dequant_hidden_fp16_batched_v2_kernel<<<dim3(gather_blocks_x, active_count), 256, 0, stream>>>(
             hidden_ptr, hidden_scale_ptr, packed_tok_ptr, d_base_offsets, d_active_counts, t, max_M, const_cast<__half*>(b_a_ptr));
         CUDA_CHECK(cudaGetLastError());
-        ws.gather_valid = true;
     }
 
     const int gemm_bucket_threshold = ec.bucket_thresh;
