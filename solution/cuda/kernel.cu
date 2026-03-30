@@ -37,8 +37,9 @@ typedef int (*CutlassBwFn)(CutlassBwArgs*, cudaStream_t);
 
 // Build libcutlass_bw_gemm.so inline (no external .sh script needed)
 static std::string build_cutlass_so() {
-    // Try pre-built paths first
+    // Try dual-tile .so first (has both 64x128 + 128x128), then pre-built
     const char* paths[] = {
+        "/tmp/libcutlass_bw_gemm_dual.so",
         "/opt/conda/envs/py312/lib/libcutlass_bw_gemm.so",
         "/tmp/libcutlass_bw_gemm.so",
     };
@@ -51,8 +52,8 @@ static std::string build_cutlass_so() {
     // Embedded build script (equivalent to build_cutlass_so.sh)
     const char* build_script = R"BUILD_SCRIPT(#!/bin/bash
 set -e
-SO_PATH="/tmp/libcutlass_bw_gemm.so"
-SRC_PATH="/tmp/cutlass_bw_build.cu"
+SO_PATH="/tmp/libcutlass_bw_gemm_dual.so"
+SRC_PATH="/tmp/cutlass_bw_dual_build.cu"
 STUBS_DIR="/tmp/trtllm_stubs"
 
 # Step 1: Find CUTLASS include path
@@ -120,7 +121,7 @@ STUB_EOF
 # Step 4: Write CUTLASS source if not exists
 if [ ! -f "$SRC_PATH" ]; then
 cat > "$SRC_PATH" << 'SRC_EOF'
-// CUTLASS blockwise FP8 GEMM with expert_ids mapping (no D2D weight copy)
+// CUTLASS blockwise FP8 GEMM with dual tile configs: 64x128 + 128x128
 #include <cuda_runtime.h>
 #include <algorithm>
 #include "cutlass/cutlass.h"
@@ -137,30 +138,44 @@ using EA = cutlass::float_e4m3_t; using EB = cutlass::float_e4m3_t;
 using EAcc = float; using EC = cutlass::bfloat16_t;
 using LA = cutlass::layout::RowMajor; using LB = cutlass::layout::ColumnMajor;
 using LC = cutlass::layout::RowMajor;
-using Tl = Shape<_128,_128,_128>; using Cl = Shape<_1,_1,_1>;
 using SC = cutlass::detail::Sm100BlockwiseScaleConfig<1,128,128,UMMA::Major::K,UMMA::Major::K>;
 using LSFA = decltype(SC::deduce_layoutSFA()); using LSFB = decltype(SC::deduce_layoutSFB());
 using PS = cutlass::gemm::GroupProblemShape<Shape<int,int,int>>;
-using Ep = typename cutlass::epilogue::collective::CollectiveBuilder<
-    cutlass::arch::Sm100,cutlass::arch::OpClassTensorOp,Tl,Cl,
+using Tl128 = Shape<_128,_128,_128>; using Cl1 = Shape<_1,_1,_1>;
+using Ep128 = typename cutlass::epilogue::collective::CollectiveBuilder<
+    cutlass::arch::Sm100,cutlass::arch::OpClassTensorOp,Tl128,Cl1,
     cutlass::epilogue::collective::EpilogueTileAuto,
     EAcc,EAcc,EC,LC*,8,EC,LC*,8,
     cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm>::CollectiveOp;
-using Ml = typename cutlass::gemm::collective::CollectiveBuilder<
+using Ml128 = typename cutlass::gemm::collective::CollectiveBuilder<
     cutlass::arch::Sm100,cutlass::arch::OpClassTensorOp,
     EA,cute::tuple<LA*,LSFA*>,16,EB,cute::tuple<LB*,LSFB*>,16,
-    EAcc,Tl,Cl,
+    EAcc,Tl128,Cl1,
     cutlass::gemm::collective::StageCountAutoCarveout<
-        static_cast<int>(sizeof(typename Ep::SharedStorage))>,
+        static_cast<int>(sizeof(typename Ep128::SharedStorage))>,
     cutlass::gemm::KernelPtrArrayTmaWarpSpecializedBlockwise1SmSm100>::CollectiveOp;
-using Kn = cutlass::gemm::kernel::GemmUniversal<PS,Ml,Ep>;
-using Gm = cutlass::gemm::device::GemmUniversalAdapter<Kn>;
-using StA = typename Gm::GemmKernel::InternalStrideA;
-using StB = typename Gm::GemmKernel::InternalStrideB;
-using StD = typename Gm::GemmKernel::InternalStrideD;
-using ILSFA = cute::remove_pointer_t<typename Ml::LayoutSFA>;
-using ILSFB = cute::remove_pointer_t<typename Ml::LayoutSFB>;
-
+using Kn128 = cutlass::gemm::kernel::GemmUniversal<PS,Ml128,Ep128>;
+using Gm128 = cutlass::gemm::device::GemmUniversalAdapter<Kn128>;
+using Tl64 = Shape<_64,_128,_128>;
+using Ep64 = typename cutlass::epilogue::collective::CollectiveBuilder<
+    cutlass::arch::Sm100,cutlass::arch::OpClassTensorOp,Tl64,Cl1,
+    cutlass::epilogue::collective::EpilogueTileAuto,
+    EAcc,EAcc,EC,LC*,8,EC,LC*,8,
+    cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm>::CollectiveOp;
+using Ml64 = typename cutlass::gemm::collective::CollectiveBuilder<
+    cutlass::arch::Sm100,cutlass::arch::OpClassTensorOp,
+    EA,cute::tuple<LA*,LSFA*>,16,EB,cute::tuple<LB*,LSFB*>,16,
+    EAcc,Tl64,Cl1,
+    cutlass::gemm::collective::StageCountAutoCarveout<
+        static_cast<int>(sizeof(typename Ep64::SharedStorage))>,
+    cutlass::gemm::KernelPtrArrayTmaWarpSpecializedBlockwise1SmSm100>::CollectiveOp;
+using Kn64 = cutlass::gemm::kernel::GemmUniversal<PS,Ml64,Ep64>;
+using Gm64 = cutlass::gemm::device::GemmUniversalAdapter<Kn64>;
+using StA = typename Gm128::GemmKernel::InternalStrideA;
+using StB = typename Gm128::GemmKernel::InternalStrideB;
+using StD = typename Gm128::GemmKernel::InternalStrideD;
+using ILSFA = cute::remove_pointer_t<typename Ml128::LayoutSFA>;
+using ILSFB = cute::remove_pointer_t<typename Ml128::LayoutSFB>;
 __global__ void prep(EA* A, EB* B, EAcc* SFA, EAcc* SFB, EC* D,
     int* mi, int* expert_ids, int n, int k, int ng,
     PS::UnderlyingProblemShape* ps, const EA** pA, const EB** pB,
@@ -177,26 +192,23 @@ __global__ void prep(EA* A, EB* B, EAcc* SFA, EAcc* SFB, EC* D,
     sA[i]=cutlass::make_cute_packed_stride(StA{},{m,k,1});
     sB[i]=cutlass::make_cute_packed_stride(StB{},{n,k,1});
     sD[i]=cutlass::make_cute_packed_stride(StD{},{m,n,1});
-    pA[i]=A+int64_t(off)*k;
-    pB[i]=B+int64_t(eid)*n*k;
+    pA[i]=A+int64_t(off)*k; pB[i]=B+int64_t(eid)*n*k;
     pD[i]=D+int64_t(off)*n;
     lA[i]=SC::tile_atom_to_shape_SFA(make_shape(m,n,k,1));
     pSFA[i]=SFA+int64_t(off)*sk;
     lB[i]=SC::tile_atom_to_shape_SFB(make_shape(m,n,k,1));
     pSFB[i]=SFB+int64_t(eid)*sn*sk;
 }
-
-static Gm g_gemm;
+static Gm128 g_gemm128; static Gm64 g_gemm64;
 static cutlass::KernelHardwareInfo g_hw;
-static void* g_ws=nullptr; static size_t g_ws_sz=0;
-static bool g_init=false;
-static int g_mx=0;
+static void* g_ws128=nullptr; static size_t g_ws128_sz=0;
+static void* g_ws64=nullptr; static size_t g_ws64_sz=0;
+static bool g_init=false; static int g_mx=0;
 static PS::UnderlyingProblemShape* d_ps=nullptr;
 static EA const** d_pA=nullptr; static EB const** d_pB=nullptr; static EC** d_pD=nullptr;
 static EAcc const** d_pSFA=nullptr; static EAcc const** d_pSFB=nullptr;
 static StA* d_sA=nullptr; static StB* d_sB=nullptr; static StD* d_sD=nullptr;
 static ILSFA* d_lA=nullptr; static ILSFB* d_lB=nullptr;
-
 static void grow(int G){if(G<=g_mx)return;int n=std::max(G,64);
     if(d_ps){cudaFree(d_ps);cudaFree(d_pA);cudaFree(d_pB);cudaFree(d_pD);
              cudaFree(d_pSFA);cudaFree(d_pSFB);cudaFree(d_sA);cudaFree(d_sB);
@@ -207,13 +219,11 @@ static void grow(int G){if(G<=g_mx)return;int n=std::max(G,64);
     cudaMalloc(&d_sA,n*sizeof(*d_sA));cudaMalloc(&d_sB,n*sizeof(*d_sB));
     cudaMalloc(&d_sD,n*sizeof(*d_sD));
     cudaMalloc(&d_lA,n*sizeof(*d_lA));cudaMalloc(&d_lB,n*sizeof(*d_lB));g_mx=n;}
-
 struct GemmArgs {
     int num_groups; int N, K;
     void* A; void* B; void* D; void* SFA; void* SFB;
     int* m_indptr; int* expert_ids;
 };
-
 extern "C" int cutlass_blockwise_fp8_gemm(GemmArgs* a, cudaStream_t stream) {
     if(!g_init){g_hw.device_id=0;g_hw.sm_count=cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);g_init=true;}
     int G=a->num_groups; grow(G);
@@ -225,16 +235,38 @@ extern "C" int cutlass_blockwise_fp8_gemm(GemmArgs* a, cudaStream_t stream) {
         a->m_indptr,a->expert_ids,a->N,a->K,G,
         d_ps,(const EA**)d_pA,(const EB**)d_pB,(const EAcc**)d_pSFA,(const EAcc**)d_pSFB,
         (EC**)d_pD,d_sA,d_sB,d_sD,d_lA,d_lB);}
-    typename Gm::Arguments args{cutlass::gemm::GemmUniversalMode::kGrouped,
+    typename Gm64::Arguments args{cutlass::gemm::GemmUniversalMode::kGrouped,
         {G,d_ps,nullptr},{(const EA**)d_pA,d_sA,(const EB**)d_pB,d_sB,
          (const EAcc**)d_pSFA,d_lA,(const EAcc**)d_pSFB,d_lB},
         {{},nullptr,nullptr,(EC**)d_pD,d_sD},g_hw};
     args.epilogue.thread.alpha=1.f; args.epilogue.thread.beta=0.f;
-    auto st=g_gemm.can_implement(args); if(st!=cutlass::Status::kSuccess) return -1;
-    size_t need=Gm::get_workspace_size(args);
-    if(need>g_ws_sz){if(g_ws)cudaFree(g_ws);cudaMalloc(&g_ws,need);g_ws_sz=need;}
-    st=g_gemm.initialize(args,g_ws,stream); if(st!=cutlass::Status::kSuccess) return -2;
-    st=g_gemm.run(stream); return st==cutlass::Status::kSuccess?0:-3;
+    auto st=g_gemm64.can_implement(args); if(st!=cutlass::Status::kSuccess) return -1;
+    size_t need=Gm64::get_workspace_size(args);
+    if(need>g_ws64_sz){if(g_ws64)cudaFree(g_ws64);cudaMalloc(&g_ws64,need);g_ws64_sz=need;}
+    st=g_gemm64.initialize(args,g_ws64,stream); if(st!=cutlass::Status::kSuccess) return -2;
+    st=g_gemm64.run(stream); return st==cutlass::Status::kSuccess?0:-3;
+}
+extern "C" int cutlass_blockwise_fp8_gemm_128(GemmArgs* a, cudaStream_t stream) {
+    if(!g_init){g_hw.device_id=0;g_hw.sm_count=cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);g_init=true;}
+    int G=a->num_groups; grow(G);
+    {cudaLaunchConfig_t c; c.gridDim=(G+255)/256; c.blockDim=std::min(G,256);
+     c.dynamicSmemBytes=0; c.stream=stream;
+     cudaLaunchAttribute at[1]; at[0].id=cudaLaunchAttributeProgrammaticStreamSerialization;
+     at[0].val.programmaticStreamSerializationAllowed=true; c.numAttrs=1; c.attrs=at;
+     cudaLaunchKernelEx(&c,prep,(EA*)a->A,(EB*)a->B,(EAcc*)a->SFA,(EAcc*)a->SFB,(EC*)a->D,
+        a->m_indptr,a->expert_ids,a->N,a->K,G,
+        d_ps,(const EA**)d_pA,(const EB**)d_pB,(const EAcc**)d_pSFA,(const EAcc**)d_pSFB,
+        (EC**)d_pD,d_sA,d_sB,d_sD,d_lA,d_lB);}
+    typename Gm128::Arguments args{cutlass::gemm::GemmUniversalMode::kGrouped,
+        {G,d_ps,nullptr},{(const EA**)d_pA,d_sA,(const EB**)d_pB,d_sB,
+         (const EAcc**)d_pSFA,d_lA,(const EAcc**)d_pSFB,d_lB},
+        {{},nullptr,nullptr,(EC**)d_pD,d_sD},g_hw};
+    args.epilogue.thread.alpha=1.f; args.epilogue.thread.beta=0.f;
+    auto st=g_gemm128.can_implement(args); if(st!=cutlass::Status::kSuccess) return -1;
+    size_t need=Gm128::get_workspace_size(args);
+    if(need>g_ws128_sz){if(g_ws128)cudaFree(g_ws128);cudaMalloc(&g_ws128,need);g_ws128_sz=need;}
+    st=g_gemm128.initialize(args,g_ws128,stream); if(st!=cutlass::Status::kSuccess) return -2;
+    st=g_gemm128.run(stream); return st==cutlass::Status::kSuccess?0:-3;
 }
 SRC_EOF
 fi
@@ -273,13 +305,15 @@ python3 -c "import ctypes; ctypes.CDLL('$SO_PATH'); print('Verification: OK')"
         return "";
     }
 
-    const char* so_path = "/tmp/libcutlass_bw_gemm.so";
+    const char* so_path = "/tmp/libcutlass_bw_gemm_dual.so";
     if (access(so_path, F_OK) == 0) {
         fprintf(stderr, "[CUTLASS] Build successful: %s\n", so_path);
         return so_path;
     }
     return "";
 }
+
+static CutlassBwFn g_cutlass_fn_128 = nullptr;  // 128x128x128 tile for large M
 
 static CutlassBwFn get_cutlass_bw_fn() {
     static CutlassBwFn fn = nullptr;
@@ -288,7 +322,10 @@ static CutlassBwFn get_cutlass_bw_fn() {
         std::string so_path = build_cutlass_so();
         if (!so_path.empty()) {
             void* lib = dlopen(so_path.c_str(), RTLD_NOW);
-            if (lib) fn = (CutlassBwFn)dlsym(lib, "cutlass_blockwise_fp8_gemm");
+            if (lib) {
+                fn = (CutlassBwFn)dlsym(lib, "cutlass_blockwise_fp8_gemm");
+                g_cutlass_fn_128 = (CutlassBwFn)dlsym(lib, "cutlass_blockwise_fp8_gemm_128");
+            }
             else fprintf(stderr, "[CUTLASS] dlopen failed: %s\n", dlerror());
         }
     }
@@ -738,8 +775,8 @@ __global__ void swiglu_rowscale_fp16_batched_kernel(
         const int i2 = j * kThreads + tid;
         const float2 f1 = __half22float2(g1_h2[i2]);
         const float2 f2 = __half22float2(g1_h2[kIntermediate / 2 + i2]);
-        const float v0 = (f2.x / (1.0f + __expf(-f2.x))) * f1.x;
-        const float v1 = (f2.y / (1.0f + __expf(-f2.y))) * f1.y;
+        const float v0 = __fdividef(f2.x, 1.0f + __expf(-f2.x)) * f1.x;
+        const float v1 = __fdividef(f2.y, 1.0f + __expf(-f2.y)) * f1.y;
         local_vals[j * 2]     = v0;
         local_vals[j * 2 + 1] = v1;
         local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
@@ -774,9 +811,9 @@ __global__ void swiglu_to_fp8_kernel(
     const int32_t* __restrict__ d_counts,
     uint8_t* __restrict__ c_fp8, float* __restrict__ sfa_out,
     float* __restrict__ row_scale_out) {
-    constexpr int kI = kIntermediate;
+    constexpr int kI = kIntermediate;  // 2048
     constexpr int kThreads = 256;
-    constexpr int kEPT = kI / kThreads;
+    constexpr int kEPT = kI / kThreads;  // 8
     const int expert = blockIdx.y, row = blockIdx.x;
     if (row >= d_counts[expert]) return;
     const int tid = threadIdx.x;
@@ -786,21 +823,37 @@ __global__ void swiglu_to_fp8_kernel(
         int idx = j * kThreads + tid;
         float x1 = __bfloat162float(g1_bf16[g1_base + idx]);
         float x2 = __bfloat162float(g1_bf16[g1_base + kI + idx]);
-        vals[j] = (x2 / (1.0f + __expf(-x2))) * x1;
+        vals[j] = __fdividef(x2, 1.0f + __expf(-x2)) * x1;
     }
-    constexpr int Ib = kI / kBlock;
+    // Each thread in tid [0,127] contributes to even blocks (2j), tid [128,255] to odd blocks (2j+1)
+    // For each j, all 128 threads in a half contribute to the same block
+    // Use warp reduction + shared memory instead of atomicMax
+    constexpr int Ib = kI / kBlock;  // 16
     __shared__ float smem_block_max[16];
     __shared__ float smem_block_inv[16];
-    if (tid < Ib) smem_block_max[tid] = 0.0f;
-    __syncthreads();
+    // Compute per-block max using warp reduction
+    // tid_half: 0=even blocks, 1=odd blocks
+    const int tid_half = tid >> 7;  // 0 for tid<128, 1 for tid>=128
+    const int tid_in_half = tid & 127;  // 0-127 within each half
+    const int warp_in_half = tid_in_half >> 5;  // 0-3 warps per half
+    const int lane = tid & 31;
+    __shared__ float smem_warp_max[16 * 4];  // 16 blocks * 4 warps per half
+    // For each j, compute max within warp for block (2j + tid_half)
+    #pragma unroll
     for (int j = 0; j < kEPT; j++) {
-        int idx = j * kThreads + tid;
-        int blk = idx / kBlock;
-        atomicMax(reinterpret_cast<int*>(&smem_block_max[blk]), __float_as_int(fabsf(vals[j])));
+        int blk = 2 * j + tid_half;
+        float v = fabsf(vals[j]);
+        // Warp-level reduction
+        for (int s = 16; s > 0; s >>= 1)
+            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, s));
+        if (lane == 0) smem_warp_max[blk * 4 + warp_in_half] = v;
     }
     __syncthreads();
+    // Final reduction across 4 warps per block
     if (tid < Ib) {
-        float bmax = fmaxf(smem_block_max[tid], 1e-12f);
+        float bmax = fmaxf(fmaxf(smem_warp_max[tid*4], smem_warp_max[tid*4+1]),
+                          fmaxf(smem_warp_max[tid*4+2], smem_warp_max[tid*4+3]));
+        bmax = fmaxf(bmax, 1e-12f);
         smem_block_inv[tid] = 448.0f / bmax;
         sfa_out[((int64_t)expert * max_M + row) * Ib + tid] = bmax / 448.0f;
     }
@@ -863,16 +916,160 @@ __global__ void gather_fp8_and_scales_k(
     if (row >= dc[i]) return;
     const int tok = pt[bo[i] + row];
     const int tid = threadIdx.x;
-    constexpr int kVec8 = kHidden / 8;
+    constexpr int kVec16 = kHidden / 16;
     const int64_t out_base = (int64_t)i * mM * kHidden + (int64_t)row * kHidden;
     const int64_t in_base = (int64_t)tok * kHidden;
-    for (int h8 = tid; h8 < kVec8; h8 += blockDim.x)
-        *reinterpret_cast<uint2*>(o_fp8 + out_base + h8 * 8)
-            = *reinterpret_cast<const uint2*>(h + in_base + h8 * 8);
+    for (int h16 = tid; h16 < kVec16; h16 += blockDim.x)
+        *reinterpret_cast<uint4*>(o_fp8 + out_base + h16 * 16)
+            = *reinterpret_cast<const uint4*>(h + in_base + h16 * 16);
     constexpr int Hb = kHidden / kBlock;
     const int64_t s_out_base = (int64_t)i * mM * Hb + (int64_t)row * Hb;
     for (int hb = tid; hb < Hb; hb += blockDim.x)
         o_scales[s_out_base + hb] = hs[hb * t + tok];
+}
+
+// Tight-packed gather: uses cumulative row_offsets instead of i*mM
+// 1D-grid gather: launches total_tight_rows blocks instead of max_M*active_count
+__global__ void gather_fp8_and_scales_tight_k(
+    const uint8_t* __restrict__ h, const float* __restrict__ hs,
+    const int32_t* __restrict__ pt, const int32_t* __restrict__ bo,
+    const int32_t* __restrict__ dc, const int32_t* __restrict__ row_offsets,
+    int t, int active_count,
+    uint8_t* __restrict__ o_fp8, float* __restrict__ o_scales) {
+    const int global_row = blockIdx.x;
+    // Binary search for which expert this row belongs to
+    int lo = 0, hi = active_count;
+    while (lo < hi) { int mid = (lo + hi) >> 1; if (row_offsets[mid + 1] <= global_row) lo = mid + 1; else hi = mid; }
+    const int i = lo;
+    const int row = global_row - row_offsets[i];
+    const int tok = __ldg(pt + __ldg(bo + i) + row);
+    const int tid = threadIdx.x;
+    constexpr int kVec16 = kHidden / 16;
+    const int64_t out_base = (int64_t)global_row * kHidden;
+    const int64_t in_base = (int64_t)tok * kHidden;
+    for (int h16 = tid; h16 < kVec16; h16 += blockDim.x)
+        *reinterpret_cast<uint4*>(o_fp8 + out_base + h16 * 16)
+            = __ldg(reinterpret_cast<const uint4*>(h + in_base + h16 * 16));
+    constexpr int Hb = kHidden / kBlock;
+    const int64_t s_out_base = (int64_t)global_row * Hb;
+    for (int hb = tid; hb < Hb; hb += blockDim.x)
+        o_scales[s_out_base + hb] = __ldg(hs + hb * t + tok);
+}
+
+// Tight-packed swiglu_to_fp8 using 1D grid (total_tight_rows blocks)
+// Each thread handles kEPT contiguous elements for vectorized bf16x2 reads
+__global__ void swiglu_to_fp8_tight_kernel(
+    const nv_bfloat16* __restrict__ g1_bf16,
+    const int32_t* __restrict__ row_offsets,
+    int active_count,
+    uint8_t* __restrict__ c_fp8, float* __restrict__ sfa_out,
+    float* __restrict__ row_scale_out) {
+    constexpr int kI = kIntermediate;
+    constexpr int kThreads = 256;
+    constexpr int kEPT = kI / kThreads;  // 8
+    const int out_row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t g1_base = out_row * 2 * kI;
+    // Each thread handles contiguous chunk: [tid*kEPT .. tid*kEPT+kEPT-1]
+    const int start = tid * kEPT;
+    float vals[kEPT];
+    // Vectorized bf16x2 reads: 4 pairs for x1, 4 pairs for x2
+    const nv_bfloat162* x1_ptr = reinterpret_cast<const nv_bfloat162*>(g1_bf16 + g1_base + start);
+    const nv_bfloat162* x2_ptr = reinterpret_cast<const nv_bfloat162*>(g1_bf16 + g1_base + kI + start);
+    #pragma unroll
+    for (int j = 0; j < kEPT / 2; j++) {
+        nv_bfloat162 v1 = __ldg(x1_ptr + j);
+        nv_bfloat162 v2 = __ldg(x2_ptr + j);
+        float f1_lo = __bfloat162float(v1.x), f1_hi = __bfloat162float(v1.y);
+        float f2_lo = __bfloat162float(v2.x), f2_hi = __bfloat162float(v2.y);
+        vals[j * 2]     = __fdividef(f2_lo, 1.0f + __expf(-f2_lo)) * f1_lo;
+        vals[j * 2 + 1] = __fdividef(f2_hi, 1.0f + __expf(-f2_hi)) * f1_hi;
+    }
+    // Block quantization: each block is kBlock=128 contiguous elements
+    // Thread tid handles elements [start..start+kEPT-1], block = start/kBlock
+    constexpr int Ib = kI / kBlock;
+    __shared__ float smem_block_max[Ib];
+    __shared__ float smem_block_inv[Ib];
+    if (tid < Ib) smem_block_max[tid] = 0.0f;
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < kEPT; j++) {
+        int blk = (start + j) / kBlock;
+        atomicMax(reinterpret_cast<int*>(&smem_block_max[blk]), __float_as_int(fabsf(vals[j])));
+    }
+    __syncthreads();
+    if (tid < Ib) {
+        float bmax = fmaxf(smem_block_max[tid], 1e-12f);
+        smem_block_inv[tid] = 448.0f / bmax;
+        sfa_out[out_row * Ib + tid] = bmax / 448.0f;
+    }
+    if (tid == 0) row_scale_out[out_row] = 1.0f;
+    __syncthreads();
+    const int64_t out_base = out_row * kI;
+    // All kEPT=8 contiguous elements are in the same block (8 elements < kBlock=128)
+    const int blk = start / kBlock;
+    const float inv = smem_block_inv[blk];
+    // Convert and pack 8 FP8 values, write as uint2 (8 bytes)
+    uint8_t packed[8];
+    #pragma unroll
+    for (int j = 0; j < kEPT; j++)
+        packed[j] = __nv_cvt_float_to_fp8(vals[j] * inv, __NV_SATFINITE, __NV_E4M3);
+    *reinterpret_cast<uint2*>(c_fp8 + out_base + start) = *reinterpret_cast<uint2*>(packed);
+}
+
+// Tight-packed pull-scatter from BF16 using cumulative row_offsets
+__global__ __launch_bounds__(256, 4) void pull_scatter_bf16_from_bf16_tight_kernel(
+    const nv_bfloat16* __restrict__ b_o_bf16, const int32_t* __restrict__ topk_idx,
+    const float* __restrict__ topk_w, const int32_t* __restrict__ packed_invrow,
+    const int32_t* __restrict__ le_to_rank, const int32_t* __restrict__ row_offsets,
+    int t, int local_expert_offset,
+    nv_bfloat16* __restrict__ out) {
+    constexpr int kActualVec = 4;
+    constexpr int kThreads = 256;
+    constexpr int kIter = kHidden / (kThreads * kActualVec);
+    const int tok = blockIdx.x;
+    if (tok >= t) return;
+    const int tid = threadIdx.x;
+    int64_t in_bases[kTopK]; float weights[kTopK]; int valid_count = 0;
+    #pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+        const int global_k = tok * kTopK + k;
+        const int ge = __ldg(topk_idx + global_k);
+        const int le = ge - local_expert_offset;
+        if (le < 0 || le >= kNumLocalExperts) continue;
+        const int rank = __ldg(le_to_rank + le);
+        if (rank < 0) continue;
+        const int row = __ldg(packed_invrow + global_k);
+        in_bases[valid_count] = ((int64_t)__ldg(row_offsets + rank) + row) * kHidden;
+        weights[valid_count] = __ldg(topk_w + global_k);
+        valid_count++;
+    }
+    float acc[kIter * kActualVec];
+    #pragma unroll
+    for (int j = 0; j < kIter * kActualVec; j++) acc[j] = 0.f;
+    for (int ki = 0; ki < valid_count; ++ki) {
+        const float w = weights[ki];
+        const int64_t base = in_bases[ki];
+        #pragma unroll
+        for (int iter = 0; iter < kIter; iter++) {
+            const int h = (iter * kThreads + tid) * kActualVec;
+            // Read 8 bytes (4 bf16) at once via __ldg on uint2
+            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(b_o_bf16 + base + h));
+            const nv_bfloat162* bf2 = reinterpret_cast<const nv_bfloat162*>(&raw);
+            const float2 f01 = __bfloat1622float2(bf2[0]);
+            const float2 f23 = __bfloat1622float2(bf2[1]);
+            acc[iter * 4 + 0] += f01.x * w; acc[iter * 4 + 1] += f01.y * w;
+            acc[iter * 4 + 2] += f23.x * w; acc[iter * 4 + 3] += f23.y * w;
+        }
+    }
+    const int64_t out_base = (int64_t)tok * kHidden;
+    #pragma unroll
+    for (int iter = 0; iter < kIter; iter++) {
+        const int h = (iter * kThreads + tid) * kActualVec;
+        nv_bfloat162* out2 = reinterpret_cast<nv_bfloat162*>(out + out_base + h);
+        out2[0] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 0], acc[iter * 4 + 1]));
+        out2[1] = __float22bfloat162_rn(make_float2(acc[iter * 4 + 2], acc[iter * 4 + 3]));
+    }
 }
 
 __global__ __launch_bounds__(256, 4) void pull_scatter_bf16_kernel(
@@ -961,9 +1158,12 @@ __global__ __launch_bounds__(256, 4) void pull_scatter_bf16_from_bf16_kernel(
         #pragma unroll
         for (int iter = 0; iter < kIter; iter++) {
             const int h = (iter * kThreads + tid) * kActualVec;
-            const nv_bfloat162* bf2ptr = reinterpret_cast<const nv_bfloat162*>(b_o_bf16 + base + h);
-            const float2 f01 = __bfloat1622float2(bf2ptr[0]);
-            const float2 f23 = __bfloat1622float2(bf2ptr[1]);
+            // Use __ldg for read-only texture cache path
+            const uint32_t* uptr = reinterpret_cast<const uint32_t*>(b_o_bf16 + base + h);
+            const uint32_t u0 = __ldg(uptr);
+            const uint32_t u1 = __ldg(uptr + 1);
+            const float2 f01 = __bfloat1622float2(reinterpret_cast<const nv_bfloat162&>(u0));
+            const float2 f23 = __bfloat1622float2(reinterpret_cast<const nv_bfloat162&>(u1));
             acc[iter * 4 + 0] += f01.x * w; acc[iter * 4 + 1] += f01.y * w;
             acc[iter * 4 + 2] += f23.x * w; acc[iter * 4 + 3] += f23.y * w;
         }
@@ -1000,8 +1200,8 @@ __global__ void fused_bf16_swiglu_fp16_kernel(
         *reinterpret_cast<uint32_t*>(bf_x2) = *reinterpret_cast<const uint32_t*>(g1_bf16 + g1_base + kI + i2 * 2);
         const float x1_0 = __bfloat162float(bf_x1[0]), x1_1 = __bfloat162float(bf_x1[1]);
         const float x2_0 = __bfloat162float(bf_x2[0]), x2_1 = __bfloat162float(bf_x2[1]);
-        const float v0 = (x2_0 / (1.0f + __expf(-x2_0))) * x1_0;
-        const float v1 = (x2_1 / (1.0f + __expf(-x2_1))) * x1_1;
+        const float v0 = __fdividef(x2_0, 1.0f + __expf(-x2_0)) * x1_0;
+        const float v1 = __fdividef(x2_1, 1.0f + __expf(-x2_1)) * x1_1;
         local_vals[j * 2] = v0; local_vals[j * 2 + 1] = v1;
         local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
     }
@@ -1087,6 +1287,7 @@ struct KernelWorkspace {
     bool signature_valid = false;
     std::array<uint64_t, 2> sig_w13{}, sig_s13{}, sig_w2{}, sig_s2{};
     std::array<uint8_t, kNumLocalExperts> dequant_ready{};
+    std::array<uint8_t, kNumLocalExperts> w2_dequant_ready{};
     int max_t_ws = 0;
     CudaBuf ws_topk_idx, ws_topk_w, ws_packed_tok, ws_packed_w, ws_packed_invrow;
     CudaBuf ws_counts_cursors;
@@ -1117,7 +1318,7 @@ struct KernelWorkspace {
     bool routing_counts_valid = false;
     bool gather_valid = false;
     // CUTLASS blockwise FP8
-    CudaBuf fp8_buf, sfa_buf, bf16_buf, indptr_dev, eids_dev;
+    CudaBuf fp8_buf, sfa_buf, bf16_buf, indptr_dev, eids_dev, row_offsets_dev;
     CudaBuf fp8_c_buf, sfa_c_buf, bf16_g2_buf;
 };
 
@@ -1178,6 +1379,7 @@ KernelWorkspace& get_workspace(int device_index, int chunk_cap) {
         ws.signature_valid = false;
         ws.sig_w13 = ws.sig_s13 = ws.sig_w2 = ws.sig_s2 = {0, 0};
         ws.dequant_ready.fill(0);
+        ws.w2_dequant_ready.fill(0);
         ws.max_M_batch = 0;
     }
     if (!ws.pinned_h_counts) CUDA_CHECK(cudaMallocHost(&ws.pinned_h_counts, sizeof(int32_t) * kNumLocalExperts));
@@ -1213,23 +1415,18 @@ cublasHandle_t get_cublas_handle(cudaStream_t stream) {
     return handle;
 }
 
-// Batched GEMM with automatic fallback to individual GemmEx if batched fails
-void cublas_gemm_batched_or_loop(
+// Batched GEMM using host pointer arrays directly (avoids D2H copies)
+void cublas_gemm_loop_host(
     cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
     int m, int n, int k, const float* alpha,
-    const void* const* d_A, cudaDataType Atype, int lda,
-    const void* const* d_B, cudaDataType Btype, int ldb,
-    const float* beta, void* const* d_C, cudaDataType Ctype, int ldc,
-    int batchCount, cublasComputeType_t computeType, cublasGemmAlgo_t algo)
+    void* const* h_A, cudaDataType Atype, int lda,
+    void* const* h_B, cudaDataType Btype, int ldb,
+    const float* beta, void* const* h_C, cudaDataType Ctype, int ldc,
+    int start, int count, cublasComputeType_t computeType, cublasGemmAlgo_t algo)
 {
-    // Always use individual GemmEx (cublasGemmBatchedEx via dlopen is unreliable)
-    std::vector<void*> ha(batchCount), hb(batchCount), hc(batchCount);
-    cudaMemcpy(ha.data(), d_A, batchCount * sizeof(void*), cudaMemcpyDeviceToHost);
-    cudaMemcpy(hb.data(), d_B, batchCount * sizeof(void*), cudaMemcpyDeviceToHost);
-    cudaMemcpy(hc.data(), d_C, batchCount * sizeof(void*), cudaMemcpyDeviceToHost);
-    for (int i = 0; i < batchCount; i++)
+    for (int i = start; i < start + count; i++)
         CUBLAS_CHECK(p_cublasGemmEx(handle, transa, transb, m, n, k, alpha,
-            ha[i], Atype, lda, hb[i], Btype, ldb, beta, hc[i], Ctype, ldc,
+            h_A[i], Atype, lda, h_B[i], Btype, ldb, beta, h_C[i], Ctype, ldc,
             computeType, algo));
 }
 
@@ -1374,7 +1571,7 @@ tvm::ffi::Tensor kernel(
             ws.cached_w13_ptr = gemm1_weights.data_ptr(); ws.cached_s13_ptr = gemm1_weights_scale.data_ptr();
             ws.cached_w2_ptr = gemm2_weights.data_ptr(); ws.cached_s2_ptr = gemm2_weights_scale.data_ptr();
         }
-        if (weights_changed) ws.dequant_ready.fill(0);
+        if (weights_changed) { ws.dequant_ready.fill(0); ws.w2_dequant_ready.fill(0); }
         ws.cached_routing_logits_ptr = routing_logits.data_ptr();
         ws.cached_routing_bias_ptr = routing_bias.data_ptr();
         ws.cached_routing_t = t; ws.cached_routing_offset = local_expert_offset;
@@ -1399,16 +1596,17 @@ tvm::ffi::Tensor kernel(
 
     std::array<int32_t, kNumLocalExperts> dequant_experts{}; int dequant_count = 0;
     for (int i = 0; i < active_count; ++i) { const int le = active_experts[i]; if (!ws.dequant_ready[le]) dequant_experts[dequant_count++] = static_cast<int32_t>(le); }
-    if (dequant_count > 0) {
+    if (dequant_count > 0 && !cutlass_bw) {
         CUDA_CHECK(cudaMemcpy(ws.dequant_ids.as<int32_t>(), dequant_experts.data(), sizeof(int32_t) * dequant_count, cudaMemcpyHostToDevice));
-        if (!cutlass_bw) {
-            dim3 w13_grid(kHidden / kBlock, (2 * kIntermediate) / kBlock, static_cast<unsigned int>(dequant_count));
-            dequant_w13_batched_fp16_kernel<<<w13_grid, threads, 0, stream>>>(w13_all_ptr, s13_all_ptr, ws.dequant_ids.as<int32_t>(), ws.w13_all.as<__half>());
-            CUDA_CHECK(cudaGetLastError());
-        }
+        dim3 w13_grid(kHidden / kBlock, (2 * kIntermediate) / kBlock, static_cast<unsigned int>(dequant_count));
+        dequant_w13_batched_fp16_kernel<<<w13_grid, threads, 0, stream>>>(w13_all_ptr, s13_all_ptr, ws.dequant_ids.as<int32_t>(), ws.w13_all.as<__half>());
+        CUDA_CHECK(cudaGetLastError());
         dim3 w2_grid(kIntermediate / kBlock, kHidden / kBlock, static_cast<unsigned int>(dequant_count));
         dequant_w2_batched_fp16_kernel<<<w2_grid, threads, 0, stream>>>(w2_all_ptr, s2_all_ptr, ws.dequant_ids.as<int32_t>(), ws.w2_all.as<__half>());
         CUDA_CHECK(cudaGetLastError());
+        for (int i = 0; i < dequant_count; ++i) ws.w2_dequant_ready[dequant_experts[i]] = 1;
+    }
+    if (dequant_count > 0) {
         for (int i = 0; i < dequant_count; ++i) ws.dequant_ready[dequant_experts[i]] = 1;
     }
 
@@ -1486,6 +1684,15 @@ tvm::ffi::Tensor kernel(
     const int32_t* d_base_offsets = d_active_counts + stride_d;
     const int32_t* d_le_to_rank = d_base_offsets + stride_d;
 
+    // Host pointer arrays for direct GemmEx calls (avoids D2H copies)
+    void** hp = ws.pinned_batch_ptrs;
+    void* const* h_A1 = hp + 0*stride_d;
+    void* const* h_B1 = hp + 1*stride_d;
+    void* const* h_C1 = hp + 2*stride_d;
+    void* const* h_A2 = hp + 3*stride_d;
+    void* const* h_B2 = hp + 4*stride_d;
+    void* const* h_C2 = hp + 5*stride_d;
+
     if (!cutlass_bw && active_count > 0 && !(routing_inputs_same && ws.gather_valid)) {
         const int gather_blocks_x = div_up(max_M * (kHidden / 8), 256);
         gather_dequant_hidden_fp16_batched_v2_kernel<<<dim3(gather_blocks_x, active_count), 256, 0, stream>>>(
@@ -1498,28 +1705,47 @@ tvm::ffi::Tensor kernel(
     const int max_gemm_buckets = ec.max_buckets;
     const bool pipeline_swiglu = ec.pipeline_swiglu_enabled && (t >= ec.longseq_threshold);
     bool cutlass_done = false;
+    int h_row_offsets[kNumLocalExperts+1];
+    int total_tight_rows = 0;
+    int32_t* d_eids = nullptr;
     if (cutlass_bw && active_count > 0) {
+        // Compute tight-packed row offsets (cumulative sum of actual expert counts)
+        h_row_offsets[0] = 0;
+        for (int i = 0; i < active_count; i++)
+            h_row_offsets[i+1] = h_row_offsets[i] + ws.pinned_h_counts[active_experts[i]];
+        total_tight_rows = h_row_offsets[active_count];
         constexpr int Hb = kHidden / kBlock;
-        const int64_t rows = (int64_t)active_count * max_M;
+        constexpr int Ib = kIntermediate / kBlock;
+        const int64_t rows = total_tight_rows;
         if (!ws.fp8_buf.defined() || ws.fp8_buf.bytes < static_cast<size_t>(rows) * kHidden) {
             ws.fp8_buf.alloc(rows * kHidden); ws.sfa_buf.alloc(rows * Hb * 4);
             ws.bf16_buf.alloc(rows * 2 * kIntermediate * 2);
-            ws.indptr_dev.alloc((kNumLocalExperts + 1) * 4); ws.eids_dev.alloc(kNumLocalExperts * 4);
+            // row_offsets_dev holds both row_offsets (active_count+1) and expert_ids (active_count)
+            ws.row_offsets_dev.alloc((2 * kNumLocalExperts + 1) * 4);
+            // Pre-allocate GEMM2 buffers too to avoid allocation in hot path
+            ws.fp8_c_buf.alloc(rows * kIntermediate); ws.sfa_c_buf.alloc(rows * Ib * 4);
+            ws.bf16_g2_buf.alloc(rows * kHidden * 2);
         }
-        gather_fp8_and_scales_k<<<dim3(max_M, active_count), 256, 0, stream>>>(
-            hidden_ptr, hidden_scale_ptr, packed_tok_ptr, d_base_offsets, d_active_counts, t, max_M,
+        // Combine row_offsets and expert_ids into one memcpy to reduce API overhead
+        // Layout: [row_offsets (active_count+1 ints)] [expert_ids (active_count ints)]
+        int h_combined[2 * kNumLocalExperts + 1];
+        memcpy(h_combined, h_row_offsets, (active_count+1)*4);
+        for (int i=0;i<active_count;i++) h_combined[active_count+1+i]=active_experts[i];
+        cudaMemcpyAsync(ws.row_offsets_dev.as<int32_t>(), h_combined, (2*active_count+1)*4, cudaMemcpyHostToDevice, stream);
+        // eids_dev points right after row_offsets in the same buffer
+        d_eids = ws.row_offsets_dev.as<int32_t>() + (active_count + 1);
+        gather_fp8_and_scales_tight_k<<<total_tight_rows, 256, 0, stream>>>(
+            hidden_ptr, hidden_scale_ptr, packed_tok_ptr, d_base_offsets, d_active_counts,
+            ws.row_offsets_dev.as<int32_t>(), t, active_count,
             ws.fp8_buf.as<uint8_t>(), ws.sfa_buf.as<float>());
         CUDA_CHECK(cudaGetLastError());
-        int h_indptr[kNumLocalExperts+1], h_eids[kNumLocalExperts];
-        for (int i=0;i<=active_count;i++) h_indptr[i]=i*max_M;
-        for (int i=0;i<active_count;i++) h_eids[i]=active_experts[i];
-        cudaMemcpyAsync(ws.indptr_dev.as<int32_t>(), h_indptr, (active_count+1)*4, cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(ws.eids_dev.as<int32_t>(), h_eids, active_count*4, cudaMemcpyHostToDevice, stream);
         CutlassBwArgs cargs; cargs.num_groups=active_count; cargs.N=2*kIntermediate; cargs.K=kHidden;
         cargs.A=ws.fp8_buf.ptr; cargs.B=const_cast<uint8_t*>(w13_all_ptr); cargs.D=ws.bf16_buf.ptr;
         cargs.SFA=ws.sfa_buf.ptr; cargs.SFB=const_cast<float*>(s13_all_ptr);
-        cargs.m_indptr=ws.indptr_dev.as<int32_t>(); cargs.expert_ids=ws.eids_dev.as<int32_t>();
-        if (cutlass_bw(&cargs, stream) == 0) cutlass_done = true;
+        cargs.m_indptr=ws.row_offsets_dev.as<int32_t>(); cargs.expert_ids=d_eids;
+        // Use 128x128 tile for large M, 64x128 (default) for small M
+        CutlassBwFn gemm1_fn = (max_M > 256 && g_cutlass_fn_128) ? g_cutlass_fn_128 : cutlass_bw;
+        if (gemm1_fn(&cargs, stream) == 0) cutlass_done = true;
     }
     if (cutlass_done) goto skip_gemm1;
 
@@ -1547,10 +1773,10 @@ tvm::ffi::Tensor kernel(
                 const int bkt_start = bkt_starts[b], bkt_end = bkt_starts[b + 1];
                 if (bkt_start >= bkt_end) continue;
                 const int bkt_m = round_up(ws.pinned_h_counts[active_experts[bkt_end - 1]], m_align);
-                cublas_gemm_batched_or_loop(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                cublas_gemm_loop_host(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     2*kIntermediate, bkt_m, kHidden, &alpha,
-                    d_A1+bkt_start, CUDA_R_16F, kHidden, d_B1+bkt_start, CUDA_R_16F, kHidden, &beta0,
-                    d_C1+bkt_start, CUDA_R_16F, 2*kIntermediate, bkt_end-bkt_start, gemm1_compute_type, gemm1_algo);
+                    h_A1, CUDA_R_16F, kHidden, h_B1, CUDA_R_16F, kHidden, &beta0,
+                    h_C1, CUDA_R_16F, 2*kIntermediate, bkt_start, bkt_end-bkt_start, gemm1_compute_type, gemm1_algo);
                 if (pipeline_swiglu) {
                     CUDA_CHECK(cudaEventRecord(bkt_events[b], stream));
                     CUDA_CHECK(cudaStreamWaitEvent(aux_stream, bkt_events[b], 0));
@@ -1570,10 +1796,10 @@ tvm::ffi::Tensor kernel(
                 CUDA_CHECK(cudaGetLastError());
             }
         } else {
-            cublas_gemm_batched_or_loop(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            cublas_gemm_loop_host(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 2*kIntermediate, max_M, kHidden, &alpha,
-                d_A1, CUDA_R_16F, kHidden, d_B1, CUDA_R_16F, kHidden, &beta0,
-                d_C1, CUDA_R_16F, 2*kIntermediate, active_count, gemm1_compute_type, gemm1_algo);
+                h_A1, CUDA_R_16F, kHidden, h_B1, CUDA_R_16F, kHidden, &beta0,
+                h_C1, CUDA_R_16F, 2*kIntermediate, 0, active_count, gemm1_compute_type, gemm1_algo);
             swiglu_rowscale_fp16_batched_kernel<<<dim3(max_M, active_count), 256, 0, stream>>>(
                 b_g1_ptr, max_M, d_active_counts, const_cast<__half*>(b_c_fp16_ptr), b_c_scale_ptr);
             CUDA_CHECK(cudaGetLastError());
@@ -1583,22 +1809,18 @@ tvm::ffi::Tensor kernel(
     skip_gemm1:
     bool cutlass_gemm2_done = false;
     const nv_bfloat16* gemm2_bf16_out = nullptr;
-    if (cutlass_done && cutlass_bw && max_M <= 128) {
-        constexpr int Ib = kIntermediate / kBlock;
-        const int64_t rows = (int64_t)active_count * max_M;
-        if (!ws.fp8_c_buf.defined() || ws.fp8_c_buf.bytes < static_cast<size_t>(rows) * kIntermediate) {
-            ws.fp8_c_buf.alloc(rows * kIntermediate); ws.sfa_c_buf.alloc(rows * Ib * 4);
-            ws.bf16_g2_buf.alloc(rows * kHidden * 2);
-        }
-        swiglu_to_fp8_kernel<<<dim3(max_M, active_count), 256, 0, stream>>>(
-            ws.bf16_buf.as<const nv_bfloat16>(), max_M, d_active_counts,
+    if (cutlass_done && cutlass_bw) {
+        swiglu_to_fp8_tight_kernel<<<total_tight_rows, 256, 0, stream>>>(
+            ws.bf16_buf.as<const nv_bfloat16>(),
+            ws.row_offsets_dev.as<int32_t>(), active_count,
             ws.fp8_c_buf.as<uint8_t>(), ws.sfa_c_buf.as<float>(), b_c_scale_ptr);
         CUDA_CHECK(cudaGetLastError());
         CutlassBwArgs cargs2; cargs2.num_groups=active_count; cargs2.N=kHidden; cargs2.K=kIntermediate;
         cargs2.A=ws.fp8_c_buf.ptr; cargs2.B=const_cast<uint8_t*>(w2_all_ptr); cargs2.D=ws.bf16_g2_buf.ptr;
         cargs2.SFA=ws.sfa_c_buf.ptr; cargs2.SFB=const_cast<float*>(s2_all_ptr);
-        cargs2.m_indptr=ws.indptr_dev.as<int32_t>(); cargs2.expert_ids=ws.eids_dev.as<int32_t>();
-        if (cutlass_bw(&cargs2, stream) == 0) { gemm2_bf16_out = ws.bf16_g2_buf.as<const nv_bfloat16>(); cutlass_gemm2_done = true; }
+        cargs2.m_indptr=ws.row_offsets_dev.as<int32_t>(); cargs2.expert_ids=d_eids;
+        CutlassBwFn gemm2_fn = (max_M > 256 && g_cutlass_fn_128) ? g_cutlass_fn_128 : cutlass_bw;
+        if (gemm2_fn(&cargs2, stream) == 0) { gemm2_bf16_out = ws.bf16_g2_buf.as<const nv_bfloat16>(); cutlass_gemm2_done = true; }
     }
     if (cutlass_done && !cutlass_gemm2_done) {
         fused_bf16_swiglu_fp16_kernel<<<dim3(max_M,active_count),256,0,stream>>>(
@@ -1607,6 +1829,14 @@ tvm::ffi::Tensor kernel(
         CUDA_CHECK(cudaGetLastError());
     }
     if (cutlass_gemm2_done) goto skip_gemm2;
+
+    // Deferred w2 dequant: only when CUTLASS was active but GEMM2 fell through to cuBLAS
+    if (cutlass_bw && dequant_count > 0) {
+        CUDA_CHECK(cudaMemcpy(ws.dequant_ids.as<int32_t>(), dequant_experts.data(), sizeof(int32_t) * dequant_count, cudaMemcpyHostToDevice));
+        dim3 w2_grid(kIntermediate / kBlock, kHidden / kBlock, static_cast<unsigned int>(dequant_count));
+        dequant_w2_batched_fp16_kernel<<<w2_grid, threads, 0, stream>>>(w2_all_ptr, s2_all_ptr, ws.dequant_ids.as<int32_t>(), ws.w2_all.as<__half>());
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     {
         const int m_align = gemm_n_align > 1 ? gemm_n_align : 16;
@@ -1617,17 +1847,17 @@ tvm::ffi::Tensor kernel(
                 const int remaining = active_count - bkt_start; const int buckets_left = n_bkts - b;
                 const int bkt_end = std::min(bkt_start + (remaining + buckets_left - 1) / buckets_left, active_count);
                 const int bkt_m = round_up(ws.pinned_h_counts[active_experts[bkt_end - 1]], m_align);
-                cublas_gemm_batched_or_loop(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                cublas_gemm_loop_host(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     kHidden, bkt_m, kIntermediate, &alpha,
-                    d_A2+bkt_start, CUDA_R_16F, kIntermediate, d_B2+bkt_start, CUDA_R_16F, kIntermediate, &beta0,
-                    d_C2+bkt_start, CUDA_R_16F, kHidden, bkt_end-bkt_start, gemm2_compute_type, gemm2_algo);
+                    h_A2, CUDA_R_16F, kIntermediate, h_B2, CUDA_R_16F, kIntermediate, &beta0,
+                    h_C2, CUDA_R_16F, kHidden, bkt_start, bkt_end-bkt_start, gemm2_compute_type, gemm2_algo);
                 bkt_start = bkt_end;
             }
         } else {
-            cublas_gemm_batched_or_loop(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            cublas_gemm_loop_host(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 kHidden, max_M, kIntermediate, &alpha,
-                d_A2, CUDA_R_16F, kIntermediate, d_B2, CUDA_R_16F, kIntermediate, &beta0,
-                d_C2, CUDA_R_16F, kHidden, active_count, gemm2_compute_type, gemm2_algo);
+                h_A2, CUDA_R_16F, kIntermediate, h_B2, CUDA_R_16F, kIntermediate, &beta0,
+                h_C2, CUDA_R_16F, kHidden, 0, active_count, gemm2_compute_type, gemm2_algo);
         }
     }
 
@@ -1635,8 +1865,9 @@ tvm::ffi::Tensor kernel(
     if (t > 0) {
         nv_bfloat16* out_ptr = static_cast<nv_bfloat16*>(out_bf16.data_ptr());
         if (gemm2_bf16_out) {
-            pull_scatter_bf16_from_bf16_kernel<<<t, 256, 0, stream>>>(gemm2_bf16_out,
-                topk_idx_ptr, topk_w_ptr, packed_invrow_ptr, d_le_to_rank, t, max_M,
+            pull_scatter_bf16_from_bf16_tight_kernel<<<t, 256, 0, stream>>>(gemm2_bf16_out,
+                topk_idx_ptr, topk_w_ptr, packed_invrow_ptr, d_le_to_rank,
+                ws.row_offsets_dev.as<int32_t>(), t,
                 static_cast<int>(local_expert_offset), out_ptr);
         } else {
             pull_scatter_bf16_kernel<<<t, 256, 0, stream>>>(b_o_ptr, b_c_scale_ptr,
