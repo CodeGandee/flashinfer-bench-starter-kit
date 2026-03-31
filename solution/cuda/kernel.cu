@@ -83,6 +83,13 @@ try:
         candidates.append(p)
 except ImportError:
     pass
+try:
+    import tilelang
+    p = os.path.join(os.path.dirname(tilelang.__file__), '3rdparty', 'cutlass', 'include')
+    if os.path.exists(os.path.join(p, 'cutlass')):
+        candidates.append(p)
+except ImportError:
+    pass
 candidates.sort(key=lambda x: ('include' in x, '44' in x), reverse=True)
 print(candidates[0] if candidates else '')
 " 2>/dev/null)
