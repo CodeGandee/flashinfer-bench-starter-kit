@@ -39,9 +39,9 @@ typedef int (*CutlassBwFn)(CutlassBwArgs*, cudaStream_t);
 static std::string build_cutlass_so() {
     // Try dual-tile .so first (has both 64x128 + 128x128), then pre-built
     const char* paths[] = {
-        "/tmp/libcutlass_bw_gemm_dual.so",
+        "/tmp/IFKernel_libcutlass_bw_gemm_dual.so",
         "/opt/conda/envs/py312/lib/libcutlass_bw_gemm.so",
-        "/tmp/libcutlass_bw_gemm.so",
+        "/tmp/IFKernel_libcutlass_bw_gemm.so",
     };
     for (auto p : paths) {
         if (access(p, F_OK) == 0) return p;
@@ -52,14 +52,24 @@ static std::string build_cutlass_so() {
     // Embedded build script (equivalent to build_cutlass_so.sh)
     const char* build_script = R"BUILD_SCRIPT(#!/bin/bash
 set -e
-SO_PATH="/tmp/libcutlass_bw_gemm_dual.so"
-SRC_PATH="/tmp/cutlass_bw_dual_build.cu"
-STUBS_DIR="/tmp/trtllm_stubs"
+SO_PATH="/tmp/IFKernel_libcutlass_bw_gemm_dual.so"
+SRC_PATH="/tmp/IFKernel_cutlass_bw_dual_build.cu"
+STUBS_DIR="/tmp/IFKernel_trtllm_stubs"
 
 # Step 1: Find CUTLASS include path
 CUTLASS_INC=$(python3 -c "
 import os, glob
 candidates = []
+# Priority 1: tilelang bundled cutlass
+try:
+    import tilelang
+    p = os.path.join(os.path.dirname(tilelang.__file__), '3rdparty', 'cutlass', 'include')
+    if os.path.exists(os.path.join(p, 'cutlass')):
+        print(p)
+        exit(0)
+except ImportError:
+    pass
+# Priority 2: flashinfer bundled cutlass
 try:
     import flashinfer
     d = os.path.join(os.path.dirname(flashinfer.__file__), 'data')
@@ -73,19 +83,14 @@ try:
                     candidates.append(os.path.join(p, 'include'))
 except ImportError:
     pass
+# Priority 3: system paths
 for p in ['/usr/local/cutlass/include', '/opt/cutlass/include']:
     if os.path.exists(os.path.join(p, 'cutlass')):
         candidates.append(p)
+# Priority 4: pip installed cutlass
 try:
     import cutlass
     p = os.path.join(os.path.dirname(cutlass.__file__), 'include')
-    if os.path.exists(os.path.join(p, 'cutlass')):
-        candidates.append(p)
-except ImportError:
-    pass
-try:
-    import tilelang
-    p = os.path.join(os.path.dirname(tilelang.__file__), '3rdparty', 'cutlass', 'include')
     if os.path.exists(os.path.join(p, 'cutlass')):
         candidates.append(p)
 except ImportError:
@@ -294,7 +299,7 @@ python3 -c "import ctypes; ctypes.CDLL('$SO_PATH'); print('Verification: OK')"
 )BUILD_SCRIPT";
 
     // Write the embedded script to a temp file and execute it
-    const char* tmp_script = "/tmp/_build_cutlass_bw.sh";
+    const char* tmp_script = "/tmp/IFKernel_build_cutlass_bw.sh";
     FILE* f = fopen(tmp_script, "w");
     if (!f) {
         fprintf(stderr, "[CUTLASS] Cannot write temp build script\n");
@@ -312,7 +317,7 @@ python3 -c "import ctypes; ctypes.CDLL('$SO_PATH'); print('Verification: OK')"
         return "";
     }
 
-    const char* so_path = "/tmp/libcutlass_bw_gemm_dual.so";
+    const char* so_path = "/tmp/IFKernel_libcutlass_bw_gemm_dual.so";
     if (access(so_path, F_OK) == 0) {
         fprintf(stderr, "[CUTLASS] Build successful: %s\n", so_path);
         return so_path;
