@@ -88,6 +88,22 @@ Edit `solution/triton/kernel.py` with your implementation.
 **For CUDA:**
 Edit `solution/cuda/kernel.cu` and `solution/cuda/binding.py` with your implementation.
 
+For repo-managed tracked-kit workflows, you can also keep multiple inactive CUDA variants under `solution/cuda/variants/<variant-id>/payload/*.src` and publish one into the live contest surface with:
+
+```bash
+pixi run -e flashinfer-dev mlsys-cli mlsys-official variant publish \
+  sparse_attention <variant-id> \
+  --kit-root extern/tracked/mlsys26-kit-sparse-attn
+```
+
+To snapshot the current live CUDA surface into a stored variant:
+
+```bash
+pixi run -e flashinfer-dev mlsys-cli mlsys-official variant create \
+  sparse_attention <variant-id> \
+  --kit-root extern/tracked/mlsys26-kit-sparse-attn
+```
+
 ## Development Workflow
 
 ### Pack Your Solution
@@ -145,9 +161,18 @@ flashinfer-bench-starter-kit/
 │   ├── triton/                  # Triton implementation
 │   │   └── kernel.py           # Your Triton kernel
 │   └── cuda/                    # CUDA implementation
-│       ├── kernel.cu           # Your CUDA kernel
-│       └── binding.py          # TVM FFI bindings
+│       ├── ACTIVE_VARIANT      # Selected stored CUDA variant
+│       ├── active.json         # Managed live-file metadata
+│       ├── kernel.cu           # Live contest-facing CUDA entry file
+│       ├── binding.py          # Optional live helper/binding file
+│       └── variants/           # Inactive CUDA variants
+│           └── <variant-id>/
+│               ├── manifest.json
+│               └── payload/
+│                   ├── kernel.cu.src
+│                   └── binding.py.src
 ├── scripts/                     # Utility scripts
+│   ├── activate_variant.py     # Compatibility wrapper around mlsys-official publish
 │   ├── run_local.py            # Local benchmark runner
 │   ├── run_modal.py            # Modal cloud benchmark runner
 │   └── pack_solution.py        # Pack source files into solution.json

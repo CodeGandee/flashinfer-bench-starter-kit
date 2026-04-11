@@ -8,17 +8,19 @@ Reads configuration from config.toml and packs the appropriate source files
 import sys
 from pathlib import Path
 
-# Add project root to path for imports
-PROJECT_ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 try:
     import tomllib
 except ImportError:
     import tomli as tomllib
 
-from flashinfer_bench import BuildSpec
-from flashinfer_bench.agents import pack_solution_from_files
+from agent_system_dissect.backends.official.starter_kit import (
+    pack_starter_kit_solution,
+    solution_to_json,
+)
 
 
 def load_config() -> dict:
@@ -34,52 +36,21 @@ def load_config() -> dict:
 def pack_solution(output_path: Path = None) -> Path:
     """Pack solution files into a Solution JSON."""
     config = load_config()
-
-    solution_config = config["solution"]
-    build_config = config["build"]
-
-    language = build_config["language"]
-    entry_point = build_config["entry_point"]
-
-    # Determine source directory based on language
-    if language == "triton":
-        source_dir = PROJECT_ROOT / "solution" / "triton"
-    elif language == "cuda":
-        source_dir = PROJECT_ROOT / "solution" / "cuda"
-    else:
-        raise ValueError(f"Unsupported language: {language}")
-
-    if not source_dir.exists():
-        raise FileNotFoundError(f"Source directory not found: {source_dir}")
-
-    # Create build spec
-    dps = build_config.get("destination_passing_style", True)
-    spec = BuildSpec(
-        language=language,
-        target_hardware=["cuda"],
-        entry_point=entry_point,
-        destination_passing_style=dps,
-    )
-
-    # Pack the solution
-    solution = pack_solution_from_files(
-        path=str(source_dir),
-        spec=spec,
-        name=solution_config["name"],
-        definition=solution_config["definition"],
-        author=solution_config["author"],
+    solution = pack_starter_kit_solution(
+        kit_root=PROJECT_ROOT,
+        definition_name=str(config["solution"]["definition"]),
     )
 
     # Write to output file
     if output_path is None:
         output_path = PROJECT_ROOT / "solution.json"
 
-    output_path.write_text(solution.model_dump_json(indent=2))
+    output_path.write_text(solution_to_json(solution), encoding="utf-8")
     print(f"Solution packed: {output_path}")
     print(f"  Name: {solution.name}")
     print(f"  Definition: {solution.definition}")
     print(f"  Author: {solution.author}")
-    print(f"  Language: {language}")
+    print(f"  Language: {solution.spec.language}")
 
     return output_path
 
