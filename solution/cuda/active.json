@@ -1,0 +1,16 @@
+{
+  "active_variant": "naive-v1",
+  "description": "Naive torch-bound reference-faithful fused-MoE CUDA implementation.",
+  "managed_files": [
+    {
+      "live_path": "binding.py",
+      "payload_path": "variants/naive-v1/payload/binding.py.src",
+      "sha1": "c30d359a88f5c923db83f7e0d2aad0bec3d00b79"
+    },
+    {
+      "live_path": "kernel.cu",
+      "payload_path": "variants/naive-v1/payload/kernel.cu.src",
+      "sha1": "d7b28b463e25fd759d51ba4aafda2f46157dd552"
+    }
+  ]
+}

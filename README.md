@@ -88,6 +88,29 @@ Edit `solution/triton/kernel.py` with your implementation.
 **For CUDA:**
 Edit `solution/cuda/kernel.cu` and `solution/cuda/binding.py` with your implementation.
 
+If you keep multiple CUDA variants in this tracked kit, store inactive variants
+under `solution/cuda/variants/<variant-id>/payload/` using cold-storage source
+suffixes such as `kernel.cu.src`. Then materialize one variant into the live
+contest-facing surface with:
+
+```bash
+pixi run -e flashinfer-dev mlsys-cli mlsys-official variant publish \
+  fused_moe <variant-id> \
+  --kit-root extern/tracked/mlsys26-kit-fused-moe
+```
+
+The live `solution/cuda/kernel.cu` surface is the thing the contest workflow
+packs and evaluates. Treat it as a materialized copy of the active variant, not
+as the long-term storage location for inactive alternatives.
+
+To snapshot the current live CUDA surface into a stored variant, use:
+
+```bash
+pixi run -e flashinfer-dev mlsys-cli mlsys-official variant create \
+  fused_moe <variant-id> \
+  --kit-root extern/tracked/mlsys26-kit-fused-moe
+```
+
 ## Development Workflow
 
 ### Pack Your Solution
@@ -97,6 +120,11 @@ Generate `solution.json` from your source files:
 ```bash
 python scripts/pack_solution.py
 ```
+
+For tracked multi-variant CUDA workspaces, this packs only the live
+`solution/cuda/` surface. Inactive payloads under `solution/cuda/variants/`
+must stay in cold-storage form such as `*.src`; packers reject real `.cu`,
+`.cpp`, `.h`, or `.py` files stored there.
 
 ### Run Local Benchmarks
 
@@ -145,9 +173,18 @@ flashinfer-bench-starter-kit/
 │   ├── triton/                  # Triton implementation
 │   │   └── kernel.py           # Your Triton kernel
 │   └── cuda/                    # CUDA implementation
-│       ├── kernel.cu           # Your CUDA kernel
-│       └── binding.py          # TVM FFI bindings
+│       ├── ACTIVE_VARIANT      # Selected stored CUDA variant
+│       ├── active.json         # Managed live-file metadata
+│       ├── kernel.cu           # Live contest-facing CUDA entry file
+│       ├── binding.py          # Optional live helper/binding file
+│       └── variants/           # Inactive CUDA variants
+│           └── <variant-id>/
+│               ├── manifest.json
+│               └── payload/
+│                   ├── kernel.cu.src
+│                   └── binding.py.src
 ├── scripts/                     # Utility scripts
+│   ├── activate_variant.py     # Compatibility wrapper around mlsys-official publish
 │   ├── run_local.py            # Local benchmark runner
 │   ├── run_modal.py            # Modal cloud benchmark runner
 │   └── pack_solution.py        # Pack source files into solution.json
@@ -277,3 +314,16 @@ You can set the `binding` field in your solution's `spec` to specify the C++ bin
   "sources": [...]
 }
 ```
+
+### Tracked CUDA Variant Guardrails
+
+For this tracked fused-MoE starter kit:
+
+- Edit inactive variants under `solution/cuda/variants/<variant-id>/payload/*.src`.
+- Use `mlsys-cli mlsys-official variant create|list|publish|remove` from the repo root to manage stored tracked-kit variants.
+- Run `pixi run -e flashinfer-dev mlsys-cli mlsys-official variant publish fused_moe <variant-id> --kit-root extern/tracked/mlsys26-kit-fused-moe` to refresh the live `solution/cuda/` surface before packing or benchmarking.
+- Do not keep real packable source files under `solution/cuda/variants/`; use
+  cold-storage suffixes like `.src` instead.
+- Treat live files such as `solution/cuda/kernel.cu` as generated working
+  copies of the active variant. If you hand-edit them, propagate the same change
+  back into the stored variant payload before switching variants.

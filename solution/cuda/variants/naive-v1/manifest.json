@@ -1,0 +1,19 @@
+{
+  "variant_id": "naive-v1",
+  "description": "Naive torch-bound reference-faithful fused-MoE CUDA implementation.",
+  "build": {
+    "language": "cuda",
+    "entry_point": "kernel.cu::kernel",
+    "binding": "torch",
+    "destination_passing_style": false
+  },
+  "supported_definitions": [
+    "moe_fp8_block_scale_ds_routing_topk8_ng8_kg4_e32_h7168_i2048"
+  ],
+  "entry_point": "kernel.cu::kernel",
+  "binding": "torch",
+  "payload_files": [
+    "binding.py",
+    "kernel.cu"
+  ]
+}
