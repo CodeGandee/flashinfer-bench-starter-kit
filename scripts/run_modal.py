@@ -2,7 +2,7 @@
 FlashInfer-Bench Modal Cloud Benchmark Runner.
 
 Automatically packs the solution from source files and runs benchmarks
-on NVIDIA B200 GPUs via Modal.
+on cloud GPUs via Modal.
 
 Setup (one-time):
     modal setup
@@ -33,7 +33,7 @@ image = (
 
 @app.function(image=image, gpu="B200:1", timeout=3600, volumes={TRACE_SET_PATH: trace_volume})
 def run_benchmark(solution: Solution, config: BenchmarkConfig = None) -> dict:
-    """Run benchmark on Modal B200 and return results."""
+    """Run benchmark on Modal and return results."""
     if config is None:
         config = BenchmarkConfig(warmup_runs=3, iterations=100, num_trials=5)
 
@@ -114,7 +114,7 @@ def main():
     solution = Solution.model_validate_json(solution_path.read_text())
     print(f"Loaded: {solution.name} ({solution.definition})")
 
-    print("\nRunning benchmark on Modal B200...")
+    print("\nRunning benchmark on Modal...")
     results = run_benchmark.remote(solution)
 
     if not results:

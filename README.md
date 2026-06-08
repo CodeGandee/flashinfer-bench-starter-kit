@@ -1,12 +1,10 @@
 # [FlashInfer AI Kernel Generation Contest @ MLSys 2026](http://mlsys26.flashinfer.ai/)
 
-Create high-performance GPU kernels for state-of-the-art LLM architectures on NVIDIA Blackwell GPUs with humans and/or AI agents.
+Create high-performance GPU kernels for state-of-the-art LLM architectures on modern data-center GPUs with humans and/or AI agents.
 
 ---
 
 <p align="center">
-  <a href="https://www.nvidia.com"><img src="images/nvidia-logo.svg" alt="NVIDIA" height="50"/></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://modal.com"><img src="images/modal-logo.png" alt="Modal" height="50"/></a>
   &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://mlsys.org"><img src="images/mlsys-logo.svg" alt="MLSys" height="50"/></a>
@@ -110,7 +108,7 @@ Requires: Local CUDA-capable GPU and `FIB_DATASET_PATH` environment variable.
 
 ### Run Cloud Benchmarks (Modal)
 
-Test your solution on NVIDIA B200 GPUs via Modal:
+Test your solution on cloud GPUs via Modal:
 
 **One-time setup:**
 
