@@ -1,4 +1,4 @@
-# [FlashInfer AI Kernel Generation Contest @ MLSys 2026](http://mlsys26.flashinfer.ai/)
+# FlashInfer AI Kernel Generation Starter Kit
 
 Create high-performance GPU kernels for state-of-the-art LLM architectures on modern data-center GPUs with humans and/or AI agents.
 
@@ -6,8 +6,6 @@ Create high-performance GPU kernels for state-of-the-art LLM architectures on mo
 
 <p align="center">
   <a href="https://modal.com"><img src="images/modal-logo.png" alt="Modal" height="50"/></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://mlsys.org"><img src="images/mlsys-logo.svg" alt="MLSys" height="50"/></a>
   &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://github.com/flashinfer-ai/flashinfer"><img src="images/flashinfer-logo.png" alt="FlashInfer" height="50"/></a>
   &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
@@ -20,11 +18,11 @@ Create high-performance GPU kernels for state-of-the-art LLM architectures on mo
 
 ## Updates
 
-* 2026.02.05: Full dataset for definitions and workloads are released at [HuggingFace](https://huggingface.co/datasets/flashinfer-ai/mlsys26-contest)
+* 2026.02.05: Full dataset for definitions and workloads released on [HuggingFace](https://huggingface.co/datasets/flashinfer-ai/mlsys26-contest)
 
-## Competition Tracks
+## Supported Tracks
 
-The competition features three tracks, each targeting a critical LLM operation:
+This starter kit supports three tracks, each targeting a critical LLM operation:
 
 | Track | Description |
 |-------|-------------|
@@ -32,7 +30,7 @@ The competition features three tracks, each targeting a critical LLM operation:
 | **sparse_attention** | Sparse attention mechanisms for long-context inference |
 | **gated_delta_net** | Gated delta network operations for efficient state updates |
 
-**Fork this template once per track** you want to compete in (separate repos for each track).
+**Fork this template once per track** you want to work on (separate repos for each track).
 
 ## Getting Started
 
@@ -50,7 +48,7 @@ pip install flashinfer-bench modal
 
 ### 3. Download the TraceSet
 
-We provide kernel definitions and workloads in [FlashInfer-Trace format](https://bench.flashinfer.ai/docs/flashinfer-trace). Clone the competition dataset from HuggingFace:
+We provide kernel definitions and workloads in [FlashInfer-Trace format](https://bench.flashinfer.ai/docs/flashinfer-trace). Clone the dataset from HuggingFace:
 
 ```bash
 git lfs install
